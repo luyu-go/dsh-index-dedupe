@@ -1,0 +1,699 @@
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { Worker } from 'node:worker_threads';
+import { buildDetailsEntry, buildIconEntry } from './detail.js';
+import { installFetchFallback } from './network.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+export const name = 'dsh-index-dedupe';
+export const reusable = true;
+
+async function loadCompatibilityEvaluator() {
+  const roots = new Set();
+  if (process.env.DSH_INSTALL_DIR) roots.add(process.env.DSH_INSTALL_DIR);
+  if (process.resourcesPath) {
+    roots.add(path.join(process.resourcesPath, 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh'));
+  }
+  roots.add(path.join(path.dirname(process.execPath), 'resources', 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh'));
+  for (const arg of process.argv) {
+    const match = String(arg).match(/^(.*app\.asar)[\\/]/);
+    if (match) roots.add(path.join(match[1], 'dsh', 'node_modules', '@deepseek-ai', 'dsh'));
+  }
+  for (const installDir of roots) {
+    try {
+      const req = createRequire(path.join(installDir, 'package.json'));
+      const mod = await import(pathToFileURL(req.resolve('@deepseek-ai/dsh-app-boot')).href);
+      const runtimeVersion = mod.getDshRuntimeVersion();
+      return (name, version) => mod.evaluatePluginCompatibility({
+        name,
+        version: version.version,
+        ...(version.engines?.dsh ? { engines: { dsh: version.engines.dsh } } : {})
+      }, {}, runtimeVersion);
+    } catch {}
+  }
+  return null;
+}
+
+function loadConfig(userConfig = {}) {
+  let fileCfg = {};
+  const cfgPath = path.join(__dirname, 'config.json');
+  try {
+    if (fs.existsSync(cfgPath)) fileCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+  } catch {}
+  const rawSources = userConfig.sources || fileCfg.sources || [];
+  const seenSources = new Set();
+  const sources = rawSources
+    .map((s, i) => (typeof s === 'string' ? { name: `source-${i + 1}`, url: s } : s))
+    .filter(s => {
+      if (!s || !s.url || seenSources.has(s.url)) return false;
+      seenSources.add(s.url);
+      return true;
+    });
+  return {
+    port: Number(userConfig.port || fileCfg.port || process.env.DSH_INDEX_PORT || 37921),
+    timeoutMs: Number(userConfig.timeoutMs || fileCfg.timeoutMs || 8000),
+    detailTimeoutMs: Number(userConfig.detailTimeoutMs || fileCfg.detailTimeoutMs || 12000),
+    iconTimeoutMs: Number(userConfig.iconTimeoutMs || fileCfg.iconTimeoutMs || 12000),
+    npmCanonical: (Array.isArray(userConfig.npmCanonical) ? userConfig.npmCanonical : fileCfg.npmCanonical || [])
+      .filter(name => typeof name === 'string' && name.trim())
+      .map(name => name.trim()),
+    rawMirrors: (Array.isArray(userConfig.rawMirrors) ? userConfig.rawMirrors : fileCfg.rawMirrors || [])
+      .filter(url => typeof url === 'string' && /^https:\/\//i.test(url)),
+    sources
+  };
+}
+
+export function apply(ctx, userConfig = {}) {
+  const cfg = loadConfig(userConfig);
+  const log = ctx?.logger?.('dsh-index-dedupe') ?? console;
+  const debugLog = line => {
+    try { fs.appendFileSync(path.join(__dirname, 'debug-raw.log'), `${new Date().toISOString()} ${line}\n`); } catch {}
+  };
+  const compatibilityReady = loadCompatibilityEvaluator();
+
+  async function decorateCompatibility(input) {
+    try {
+      const evaluate = await compatibilityReady;
+      if (!evaluate || !Array.isArray(input?.plugins)) return input;
+      input.metadata ??= {};
+      input.metadata.labels ??= {};
+      const warning = { title: { en: '🔴 Incompatible - cannot install', zh: '🔴 不兼容 · 无法安装' } };
+      const ordered = { incompatible: warning };
+      for (const [id, value] of Object.entries(input.metadata.labels)) {
+        if (id !== 'incompatible') ordered[id] = value;
+      }
+      input.metadata.labels = ordered;
+      for (const plugin of input.plugins) {
+        const versions = Array.isArray(plugin.versions) ? plugin.versions : [];
+        const incompatible = versions.length > 0 && versions.every(version => {
+          try {
+            return evaluate(plugin.name, version) !== undefined;
+          } catch {
+            return false;
+          }
+        });
+        plugin.metadata ??= {};
+        const labels = Array.isArray(plugin.metadata.labels)
+          ? plugin.metadata.labels.filter(label => label !== 'incompatible')
+          : [];
+        if (incompatible) labels.push('incompatible');
+        plugin.metadata.labels = labels;
+      }
+    } catch {}
+    return input;
+  }
+
+  let cache = {
+    format: 1,
+    title: { en: 'Deduped Index', zh: '去重索引' },
+    description: { en: 'Aggregated and deduplicated DSH plugin index', zh: '聚合去重后的 DSH 插件索引' },
+    metadata: { categories: {}, labels: {}, sortKeys: {} },
+    plugins: []
+  };
+  let lastUpdated = 0;
+  let loadedOnce = false;
+  let refreshing = null;
+  const stats = {};
+  const detailCache = new Map();
+
+  function findPlugin(name) {
+    return cache.plugins.find(p => p.name === name) || null;
+  }
+
+  async function getDetail(name) {
+    if (detailCache.has(name)) {
+      const entry = detailCache.get(name);
+      if (entry && typeof entry.then === 'function') return entry;
+      return entry;
+    }
+    const plugin = findPlugin(name);
+    if (!plugin) return null;
+
+    const promise = buildDetailsEntry(plugin, cfg.detailTimeoutMs, { includeIcon: false }).then((res) => {
+      detailCache.set(name, res);
+      return res;
+    }).catch(() => {
+      const fallback = { title: plugin.title, description: plugin.description, readme: '', icon: null };
+      detailCache.set(name, fallback);
+      return fallback;
+    });
+    detailCache.set(name, promise);
+    return promise;
+  }
+
+  const iconCache = new Map();
+  const iconInflight = new Map();
+  const iconBatches = [];
+  const ICON_BATCH_GAP = 1500;
+  let lastIconRequestAt = 0;
+  let activeIcons = 0;
+  let activeIconJob = null;
+  let detailActive = 0;
+  let refreshHadPartial = false;
+  let completedVersion = 0;
+
+  function dropQueuedIcons() {
+    for (const batch of iconBatches.splice(0)) {
+      for (const job of batch.jobs) {
+        job.cancelled = true;
+        job.resolve({ icon: null, failed: false });
+      }
+    }
+  }
+
+  function enqueueIconJob(job) {
+    const now = Date.now();
+    if (job.urgent) {
+      iconBatches.unshift({ jobs: [job] });
+      lastIconRequestAt = now;
+      return;
+    }
+    if (iconBatches.length && now - lastIconRequestAt <= ICON_BATCH_GAP) {
+      iconBatches[0].jobs.push(job);
+    } else {
+      iconBatches.unshift({ jobs: [job] });
+    }
+    lastIconRequestAt = now;
+  }
+
+  function takeNextIconJob() {
+    while (iconBatches.length > 0) {
+      const batch = iconBatches[0];
+      if (batch.jobs.length > 0) return batch.jobs.shift();
+      iconBatches.shift();
+    }
+    return null;
+  }
+
+  function pumpIcons() {
+    while (activeIcons < 2) {
+      const job = takeNextIconJob();
+      if (!job) break;
+      if (detailActive > 0 && !job.urgent) {
+        iconBatches[0]?.jobs.unshift(job);
+        break;
+      }
+      activeIcons++;
+      activeIconJob = job;
+      Promise.resolve().then(job.run).catch(() => job.resolve({ icon: null, failed: true })).finally(() => {
+        activeIcons--;
+        if (activeIconJob === job) activeIconJob = null;
+        pumpIcons();
+      });
+    }
+  }
+
+  function getIcon(name, urgent = false) {
+    if (iconCache.has(name)) {
+      const cached = iconCache.get(name);
+      if (!cached.failed || Date.now() - (cached.at || 0) < 300000) return Promise.resolve(cached);
+      iconCache.delete(name);
+    }
+    if (iconInflight.has(name)) return iconInflight.get(name);
+    const plugin = findPlugin(name);
+    if (!plugin) return Promise.resolve({ icon: null, failed: false });
+    const queuedAt = Date.now();
+    let job;
+    const promise = new Promise((resolve) => {
+      job = {
+        queuedAt,
+        cancelled: false,
+        urgent,
+        resolve,
+        run: async () => {
+          if (job.cancelled) {
+            job.cancelled = true;
+            resolve({ icon: null, failed: false });
+            return;
+          }
+          try {
+            const res = await buildIconEntry(plugin, cfg.iconTimeoutMs);
+            const icon = res?.icon || null;
+            resolve(job.cancelled ? { icon: null, failed: false } : { icon, failed: !icon });
+          } catch {
+            resolve(job.cancelled ? { icon: null, failed: false } : { icon: null, failed: true });
+          }
+        }
+      };
+      enqueueIconJob(job);
+      pumpIcons();
+    });
+    const pending = promise.then(result => {
+      if (result.failed) iconCache.set(name, { icon: null, failed: true, at: Date.now() });
+      else if (result.icon) iconCache.set(name, { icon: result.icon, failed: false });
+      if (iconInflight.get(name) === pending) iconInflight.delete(name);
+      return result;
+    });
+    iconInflight.set(name, pending);
+    return pending;
+  }
+
+  function prioritizeIcon(name) {
+    const cached = iconCache.get(name);
+    if (cached && !cached.failed) return;
+    if (cached?.failed) iconCache.delete(name);
+    void getIcon(name, true);
+  }
+
+  function doRefresh() {
+    if (refreshing) return refreshing;
+    refreshing = new Promise((resolve, reject) => {
+      let worker;
+      try {
+        worker = new Worker(new URL('./worker.js', import.meta.url), {
+          workerData: {
+            sources: cfg.sources,
+            timeoutMs: cfg.timeoutMs,
+            port: cfg.port,
+            npmCanonical: cfg.npmCanonical
+          }
+        });
+      } catch (err) {
+        loadedOnce = true;
+        reject(err);
+        return;
+      }
+
+      let messageChain = Promise.resolve();
+      worker.on('message', (msg) => {
+        if (!msg?.cache) return;
+        messageChain = messageChain.then(async () => {
+          const decorated = await decorateCompatibility(msg.cache);
+          if (msg.partial) {
+            refreshHadPartial = true;
+            const fresh = new Map(decorated.plugins.map(plugin => [plugin.name, plugin]));
+            const ordered = [];
+            const seen = new Set();
+            for (const plugin of cache.plugins) {
+              const next = fresh.get(plugin.name);
+              ordered.push(next ? { ...plugin, ...next } : plugin);
+              seen.add(plugin.name);
+            }
+            for (const plugin of decorated.plugins) {
+              if (!seen.has(plugin.name)) ordered.push(plugin);
+            }
+            cache = { ...decorated, plugins: ordered };
+            if (msg.stats) Object.assign(stats, msg.stats);
+            lastUpdated = Date.now();
+            loadedOnce = true;
+            invalidateMarketCache();
+            return;
+          }
+          const hadPartial = refreshHadPartial;
+          if (hadPartial) {
+            const fresh = new Map(decorated.plugins.map(plugin => [plugin.name, plugin]));
+            const ordered = [];
+            const seen = new Set();
+            for (const plugin of cache.plugins) {
+              const next = fresh.get(plugin.name);
+              ordered.push(next ? { ...plugin, ...next } : plugin);
+              seen.add(plugin.name);
+            }
+            for (const plugin of decorated.plugins) {
+              if (!seen.has(plugin.name)) ordered.push(plugin);
+            }
+            cache = { ...decorated, plugins: ordered };
+          } else {
+            cache = decorated;
+          }
+          Object.assign(stats, msg.stats || {});
+          lastUpdated = Date.now();
+          loadedOnce = true;
+          if (hadPartial) {
+            refreshHadPartial = false;
+            completedVersion = Date.now();
+            invalidateMarketCache();
+          }
+          log.info?.(`dedupe refresh: ${cache.plugins.length} plugins`);
+          resolve(cache);
+        });
+      });
+
+      worker.on('error', (err) => {
+        loadedOnce = true;
+        log.warn?.(`worker refresh failed: ${err}`);
+        reject(err);
+      });
+
+      worker.on('exit', (code) => {
+        if (code !== 0) {
+          loadedOnce = true;
+          reject(new Error(`worker exited with code ${code}`));
+        }
+      });
+    }).finally(() => {
+      refreshing = null;
+    });
+
+    return refreshing;
+  }
+
+  let localPort = 0;
+  let marketRef = null;
+  function invalidateMarketCache() {
+    try {
+      if (marketRef?.cache instanceof Map) {
+        marketRef.cache.clear();
+      }
+      if (marketRef?.errors instanceof Map) marketRef.errors.clear();
+      let emitted = false;
+      try {
+        marketRef?.ctx?.emit?.('plugin-market/changed');
+        marketRef?.ctx?.emit?.('plugin-manager/changed');
+        emitted = true;
+      } catch {}
+      if (!emitted) {
+        ctx.emit?.('plugin-market/changed');
+        ctx.emit?.('plugin-manager/changed');
+      }
+    } catch {}
+  }
+  function resolveRawToLocal(rawUrl) {
+    if (!localPort) return null;
+    debugLog(`RESOLVE ${rawUrl}`);
+    let raw;
+    try { raw = new URL(rawUrl); } catch { return null; }
+    if (raw.hostname !== 'raw.githubusercontent.com') return null;
+    const parts = raw.pathname.split('/').filter(Boolean).map(part => {
+      try { return decodeURIComponent(part); } catch { return part; }
+    });
+    if (parts.length < 4) return null;
+    const [owner, repo, , ...rest] = parts;
+    const rel = rest.join('/');
+    const repoKey = `${owner}/${repo}`.toLowerCase();
+    let plugin = null;
+    for (const p of cache.plugins) {
+      const repoUrl = p.repository?.url || p.repository || p.homepage || '';
+      const match = String(repoUrl).match(/github\.com[/:]([^/]+)\/([^/#?\s]+)/i);
+      if (!match || `${match[1]}/${match[2].replace(/\.git$/i, '')}`.toLowerCase() !== repoKey) continue;
+      const dir = String(p.repository?.directory || p.versions?.[0]?.source?.path || '').replace(/^\/+|\/+$/g, '');
+      if (!dir || rel.startsWith(`${dir}/`)) { plugin = p; break; }
+      if (!plugin) plugin = p;
+    }
+    if (!plugin) return null;
+    if (/(?:^|\/)readme(?:\.md|\.markdown)?$/i.test(rel)) {
+      const localUrl = `http://127.0.0.1:${localPort}/detail/${encodeURIComponent(plugin.name)}`;
+      debugLog(`LOCAL ${plugin.name}`);
+      return localUrl;
+    }
+    if (/(?:^|\/)locale\/[^/]+\.json$/i.test(rel)) {
+      return `http://127.0.0.1:${localPort}/__missing`;
+    }
+    return null;
+  }
+
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url || '/', 'http://127.0.0.1');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Cache-Control', 'no-store');
+
+    if (url.pathname === '/__missing') {
+      res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+      res.end('not found');
+      return;
+    }
+
+    if (url.pathname === '/__ctx') {
+      const info = { keys: Object.keys(ctx), proto: Object.getOwnPropertyNames(Object.getPrototypeOf(ctx)) };
+      for (const name of ['get', 'inject', 'pluginMarket', 'plugin', 'root']) {
+        try {
+          const value = ctx[name];
+          info[name] = typeof value === 'function' ? 'function' : value ? Object.keys(value) : null;
+        } catch (error) {
+          info[name] = `error: ${String(error)}`;
+        }
+      }
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(info, null, 2));
+      return;
+    }
+
+    if (url.pathname === '/__test-market') {
+      try {
+        const started = Date.now();
+        const result = await marketRef.readEntryDetail(
+          'http://127.0.0.1:37934/index.json',
+          'dsh-plugin-reasonix',
+          '2.61.0',
+          'zh-CN'
+        );
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({
+          ms: Date.now() - started,
+          status: result?.status,
+          origin: result?.origin,
+          length: result?.markdown?.length || 0,
+          head: result?.markdown?.slice(0, 80) || ''
+        }));
+      } catch (error) {
+        res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: String(error?.message || error) }));
+      }
+      return;
+    }
+
+    if (url.pathname === '/__update') {
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ version: completedVersion }));
+      return;
+    }
+
+    if (url.pathname === '/__invalidate') {
+      try {
+        if (marketRef?.cache instanceof Map) {
+          for (const key of [...marketRef.cache.keys()]) {
+            const text = String(key);
+            if (localPort && (text.includes(`:${localPort}/`) || text.includes(`:${cfg.port}/`))) {
+              marketRef.cache.delete(key);
+            }
+          }
+        }
+        ctx.emit?.('plugin-market/changed');
+      } catch {}
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+      res.end('{"ok":true}');
+      return;
+    }
+
+    if (url.pathname === '/health') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, port: cfg.port, loadedOnce, updatedAt: lastUpdated || null }));
+      return;
+    }
+
+    if (url.pathname === '/stats') {
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({
+        loadedOnce,
+        updatedAt: lastUpdated ? new Date(lastUpdated).toISOString() : null,
+        deduped: cache.plugins.length,
+        sortKeys: Object.keys(cache.metadata?.sortKeys || {}),
+        sources: stats
+      }, null, 2));
+      return;
+    }
+
+    if (url.pathname === '/refresh') {
+      try {
+        await doRefresh();
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({
+          ok: true,
+          updatedAt: lastUpdated ? new Date(lastUpdated).toISOString() : null,
+          deduped: cache.plugins.length
+        }));
+      } catch (err) {
+        res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: String(err?.message || err) }));
+      }
+      return;
+    }
+
+    if (url.pathname.startsWith('/detail/')) {
+      const name = decodeURIComponent(url.pathname.slice('/detail/'.length));
+      debugLog(`DETAIL ${name}`);
+      dropQueuedIcons();
+      detailActive++;
+      prioritizeIcon(name);
+      try {
+        const detail = await getDetail(name);
+        if (!detail) {
+          res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+          res.end('未找到插件');
+          return;
+        }
+        const md = detail.readme || `# ${(detail.title?.zh || detail.title?.en || name)}\n\n${(detail.description?.zh || detail.description?.en || '')}`;
+        res.writeHead(200, { 'content-type': 'text/markdown; charset=utf-8' });
+        res.end(md);
+      } catch (err) {
+        res.writeHead(200, { 'content-type': 'text/markdown; charset=utf-8' });
+        res.end(`# ${name}\n\n${String(err?.message || err)}`);
+      } finally {
+        detailActive--;
+        pumpIcons();
+      }
+      return;
+    }
+
+    if (url.pathname.startsWith('/icon/')) {
+      const name = decodeURIComponent(url.pathname.slice('/icon/'.length));
+      try {
+        const result = await getIcon(name);
+        const icon = result?.icon;
+        if (typeof icon === 'string' && icon.startsWith('data:')) {
+          const [meta, b64] = icon.split(',');
+          const mime = meta.match(/data:([^;]+)/)?.[1] || 'image/png';
+          res.writeHead(200, { 'content-type': mime, 'cache-control': 'public, max-age=3600' });
+          res.end(Buffer.from(b64, 'base64'));
+          return;
+        }
+        res.writeHead(404, {
+          'content-type': 'text/plain; charset=utf-8',
+          'cache-control': 'no-store'
+        });
+        res.end('no icon');
+      } catch {
+        res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+        res.end('no icon');
+      }
+      return;
+    }
+
+    if (url.pathname === '/index.json') {
+      if (url.searchParams.get('refresh') === '1') {
+        try { await doRefresh(); } catch {}
+      } else if (cache.plugins.length === 0 && refreshing) {
+        await Promise.race([
+          refreshing.catch(() => {}),
+          new Promise(r => setTimeout(r, 800))
+        ]);
+      }
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(cache));
+      return;
+    }
+
+    res.writeHead(404, { 'content-type': 'text/plain' });
+    res.end('not found');
+  });
+
+  let port = cfg.port;
+  let fetchGuard = null;
+  server.on('error', (err) => {
+    if (err.code === 'EADDRINUSE' && port < cfg.port + 20) {
+      port += 1;
+      log.warn?.(`port ${cfg.port} busy, trying ${port}`);
+      server.listen(port, '127.0.0.1');
+    } else {
+      log.error?.(err);
+    }
+  });
+
+  setImmediate(() => {
+    server.listen(port, '127.0.0.1', () => {
+      const actual = server.address()?.port || port;
+      localPort = actual;
+      log.info?.(`dedupe index: http://127.0.0.1:${actual}/index.json`);
+      fetchGuard = installFetchFallback({
+        configuredPort: cfg.port,
+        rawMirrors: cfg.rawMirrors,
+        resolveRaw: resolveRawToLocal,
+        onRaw: rawUrl => debugLog(`RAW ${rawUrl}`)
+      });
+      fetchGuard.setActualPort(actual);
+      doRefresh().catch(err => {
+        loadedOnce = true;
+        log.warn?.(`initial refresh failed: ${err}`);
+      });
+    });
+  });
+
+  // Make DSH's Discover page read details from this local cache first.
+  ctx.inject(['pluginMarket'], (scope) => {
+    try {
+      const market = scope.pluginMarket;
+      marketRef = market;
+      if (market?.readEntryDetail && !market.readEntryDetail.__dedupeLocal) {
+        const original = market.readEntryDetail.bind(market);
+        const wrapped = async function (url, name, version, language, options) {
+          try {
+            if (findPlugin(name)) {
+              debugLog(`MARKET_LOCAL ${name}`);
+              dropQueuedIcons();
+              prioritizeIcon(name);
+              const detail = await getDetail(name);
+              if (detail?.readme) {
+                await Promise.race([
+                  getIcon(name),
+                  new Promise(resolve => setTimeout(resolve, 4000))
+                ]);
+                return {
+                  status: 'found',
+                  origin: 'readme',
+                  markdown: detail.readme,
+                  document: `dedupe:${name}`
+                };
+              }
+            }
+          } catch {}
+          debugLog(`MARKET_ORIGINAL ${name}`);
+          return original(url, name, version, language, options);
+        };
+        wrapped.__dedupeLocal = true;
+        market.readEntryDetail = wrapped;
+        debugLog('MARKET_PATCHED');
+      }
+    } catch (error) {
+      debugLog(`MARKET_PATCH_ERROR ${String(error)}`);
+    }
+  });
+
+  // Add a non-blocking "index updated" notice without touching DSH's own UI code.
+  ctx.inject(['webServer'], (scope) => {
+    try {
+      const dispose = scope.webServer.tapIndex(html => {
+        return html;
+        if (!localPort || !html.includes('</body>')) return html;
+        const script = [
+          '(function(){',
+          'var seen=null;',
+          'function poll(){',
+          "fetch('http://127.0.0.1:" + localPort + "/__update',{cache:'no-store'})",
+          '.then(function(r){return r.json()})',
+          '.then(function(d){',
+          'var v=Number(d&&d.version)||0;',
+          'if(seen===null){seen=v;return;}',
+          'if(v<=seen)return;',
+          'seen=v;',
+          "if(sessionStorage.getItem('dsh-dedupe-dismiss')===String(v))return;",
+          "var el=document.getElementById('dsh-dedupe-update');",
+          'if(!el){',
+          "el=document.createElement('div');el.id='dsh-dedupe-update';",
+          "el.style.cssText='position:fixed;right:24px;bottom:24px;z-index:99999;display:flex;align-items:center;gap:10px;padding:10px 14px;border-radius:10px;background:#1f2937;color:#fff;box-shadow:0 8px 28px rgba(0,0,0,.25);font:13px sans-serif';",
+          "el.innerHTML='<span>插件索引已全部加载，可刷新查看</span><button id=\"dsh-dedupe-reload\" style=\"cursor:pointer;border:0;border-radius:6px;padding:5px 10px;background:#fff;color:#111\">刷新</button><button id=\"dsh-dedupe-dismiss\" aria-label=\"关闭\" style=\"cursor:pointer;border:0;background:transparent;color:#aaa;font-size:16px\">×</button>';",
+          'document.body.appendChild(el);',
+          "document.getElementById('dsh-dedupe-reload').onclick=function(){fetch('http://127.0.0.1:" + localPort + "/__invalidate').finally(function(){location.reload()})};",
+          "document.getElementById('dsh-dedupe-dismiss').onclick=function(){sessionStorage.setItem('dsh-dedupe-dismiss',String(v));el.remove()};",
+          '}',
+          '}).catch(function(){});',
+          '}',
+          'poll();setInterval(poll,3000);',
+          '})();'
+        ].join('\n');
+        return html.replace('</body>', `<script>${script}</script></body>`);
+      });
+      if (typeof dispose === 'function') ctx.on?.('dispose', dispose);
+    } catch {}
+  });
+
+  ctx.on?.('dispose', () => {
+    fetchGuard?.dispose();
+    server.close();
+  });
+}
+
+export default { name, reusable, apply };

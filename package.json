@@ -1,0 +1,21 @@
+{
+  "name": "dsh-index-dedupe",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "聚合多个 DSH 插件索引并去重，本地代理插件详情与图标（Aggregate multiple DSH plugin indexes, deduplicate, and proxy plugin details/icons locally.）",
+  "main": "index.js",
+  "files": [
+    "index.js",
+    "worker.js",
+    "detail.js",
+    "network.js",
+    "cordis.patch.yml",
+    "config.json"
+  ],
+  "keywords": ["dsh-plugin"],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

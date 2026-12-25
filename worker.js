@@ -1,0 +1,268 @@
+import { parentPort, workerData } from 'node:worker_threads';
+
+const { sources, timeoutMs, port, npmCanonical = [] } = workerData || { sources: [], timeoutMs: 5000, port: 37921 };
+const canonicalNames = new Set(Array.isArray(npmCanonical) ? npmCanonical : []);
+const canonicalCache = new Map();
+
+async function fetchJson(url) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      signal: ctrl.signal,
+      headers: { accept: 'application/json', 'user-agent': 'dsh-index-dedupe/1.6' }
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function canonicalPlugin(plugin) {
+  if (canonicalCache.has(plugin.name)) return canonicalCache.get(plugin.name);
+  const pending = (async () => {
+    try {
+      const registry = `https://registry.npmjs.org/${plugin.name.replace('/', '%2F')}`;
+      const data = await fetchJson(registry);
+      const latest = data?.['dist-tags']?.latest;
+      const manifest = data?.versions?.[latest];
+      if (!manifest) return null;
+
+      const p = { ...plugin };
+      p.versions = [{
+        version: latest,
+        publishTimestamp: Number.isFinite(Date.parse(data?.time?.[latest]))
+          ? Math.floor(Date.parse(data.time[latest]) / 1000)
+          : plugin.versions?.[0]?.publishTimestamp || 0,
+        source: { type: 'npm' },
+        engines: plugin.versions?.find(v => v.version === latest)?.engines || plugin.versions?.[0]?.engines || {}
+      }];
+
+      const npmRepo = typeof manifest.repository === 'string'
+        ? { url: manifest.repository }
+        : manifest.repository;
+      if (npmRepo && typeof npmRepo.url === 'string') {
+        p.repository = { url: npmRepo.url.replace(/^git\+/, '').replace(/\.git$/, '') };
+        if (typeof npmRepo.directory === 'string' && npmRepo.directory.trim()) {
+          p.repository.directory = npmRepo.directory.replace(/^\/+|\/+$/g, '');
+        }
+      }
+      if (typeof manifest.homepage === 'string' && manifest.homepage.trim()) p.homepage = manifest.homepage.trim();
+      if (typeof manifest.description === 'string' && manifest.description.trim()) {
+        const existing = toLocalized(plugin.description, plugin.name);
+        p.description = { ...existing, en: manifest.description.trim() };
+      }
+      return p;
+    } catch {
+      return null;
+    }
+  })();
+  canonicalCache.set(plugin.name, pending);
+  return pending;
+}
+
+function normPkg(s) {
+  if (!s || typeof s !== 'string') return '';
+  let v = s.trim().toLowerCase();
+  const at = v.lastIndexOf('@');
+  if (at > 0) v = v.slice(0, at);
+  return v;
+}
+
+function normRepo(s) {
+  if (!s || typeof s !== 'string') return '';
+  let v = s.trim().toLowerCase().replace(/^git\+/, '').replace(/\.git$/, '').replace(/\/+$/, '');
+  const m = v.match(/github\.com[/:]([^/]+)\/([^/]+)/);
+  return m ? `github:${m[1]}/${m[2]}` : v;
+}
+
+function toLocalized(val, fallback) {
+  if (val && typeof val === 'object') {
+    const en = typeof val.en === 'string' && val.en.trim() ? val.en.trim() : '';
+    const zh = typeof val.zh === 'string' && val.zh.trim() ? val.zh.trim() : '';
+    if (en && zh) return { ...val, en, zh };
+    if (en && !zh) return { ...val, en, zh: en };
+    if (zh && !en) return { ...val, en: zh, zh };
+  }
+  if (typeof val === 'string' && val.trim()) return { en: val.trim(), zh: val.trim() };
+  return { en: fallback, zh: fallback };
+}
+
+function normalizeSortKeyId(id) {
+  if (id === 'stars' || id === 'star' || id === 'github_stars') return 'github_stars';
+  return id;
+}
+
+function buildCache(merged, categories, labels, sortKeys, port) {
+  for (const p of merged) {
+    const sk = p?.metadata?.sortKeys;
+    if (sk && typeof sk === 'object') {
+      for (const k of Object.keys(sk)) {
+        if (!sortKeys[k]) sortKeys[k] = { title: { en: k, zh: k }, order: 'desc' };
+      }
+    }
+  }
+
+  const finalPlugins = [];
+  const names = new Set();
+  for (const p of merged) {
+    if (names.has(p.name)) continue;
+    names.add(p.name);
+
+    const out = { ...p };
+    const encoded = encodeURIComponent(p.name);
+    out.detailsUrl = `http://127.0.0.1:${port}/detail/${encoded}?v=0`;
+    out.icon = `http://127.0.0.1:${port}/icon/${encoded}?v=0`;
+
+    if (out.metadata && typeof out.metadata === 'object') {
+      out.metadata = { ...out.metadata };
+      const cat = out.metadata.category;
+      if (typeof cat === 'string' && cat && !categories[cat]) delete out.metadata.category;
+      else if (typeof cat !== 'string') delete out.metadata.category;
+
+      if (Array.isArray(out.metadata.labels)) {
+        out.metadata.labels = out.metadata.labels.filter(lb => typeof lb === 'string' && labels[lb]);
+      }
+
+      if (out.metadata.sortKeys && typeof out.metadata.sortKeys === 'object') {
+        const cleaned = {};
+        for (const [k, v] of Object.entries(out.metadata.sortKeys)) {
+          if (sortKeys[k]) cleaned[k] = v;
+        }
+        if (Object.keys(cleaned).length) out.metadata.sortKeys = cleaned;
+        else delete out.metadata.sortKeys;
+      }
+    }
+    finalPlugins.push(out);
+  }
+
+  const outCategories = {};
+  for (const [id, v] of Object.entries(categories)) outCategories[id] = { ...v, title: toLocalized(v?.title, id) };
+  const outLabels = {};
+  for (const [id, v] of Object.entries(labels)) outLabels[id] = { ...v, title: toLocalized(v?.title, id) };
+  const outSortKeys = {};
+  for (const [id, v] of Object.entries(sortKeys)) {
+    outSortKeys[id] = { ...v, title: toLocalized(v?.title, id), order: v?.order === 'asc' ? 'asc' : 'desc' };
+  }
+
+  return {
+    format: 1,
+    title: { en: 'Deduped Index', zh: '去重索引' },
+    description: { en: 'Aggregated and deduplicated DSH plugin index', zh: '聚合去重后的 DSH 插件索引' },
+    metadata: { categories: outCategories, labels: outLabels, sortKeys: outSortKeys },
+    plugins: finalPlugins
+  };
+}
+
+const sourceFetchers = [];
+let activeSourceFetches = 0;
+async function fetchSourceJson(url) {
+  if (activeSourceFetches >= 4) {
+    await new Promise(resolve => sourceFetchers.push(resolve));
+  }
+  activeSourceFetches++;
+  try {
+    return await fetchJson(url);
+  } finally {
+    activeSourceFetches--;
+    const next = sourceFetchers.shift();
+    if (next) next();
+  }
+}
+
+(async () => {
+  const merged = [];
+  const seenPkg = new Map();
+  const seenRepo = new Map();
+  const categories = {};
+  const labels = {};
+  const sortKeys = {};
+  const stats = {};
+  let pending = sources.length;
+  let sentPartial = false;
+
+  if (sources.length === 0) {
+    parentPort.postMessage({ cache: buildCache(merged, categories, labels, sortKeys, port), stats });
+    return;
+  }
+
+  for (const src of sources) {
+    const t0 = Date.now();
+    fetchSourceJson(src.url)
+      .then(async (data) => {
+        const list = Array.isArray(data?.plugins) ? data.plugins : [];
+        stats[src.name] = { ok: true, count: list.length, ms: Date.now() - t0, err: null };
+
+        const upMeta = data?.metadata;
+        if (upMeta && typeof upMeta === 'object') {
+          for (const [id, v] of Object.entries(upMeta.categories || {})) {
+            if (!categories[id]) categories[id] = v;
+          }
+          for (const [id, v] of Object.entries(upMeta.labels || {})) {
+            if (!labels[id]) labels[id] = v;
+          }
+          for (const [id, v] of Object.entries(upMeta.sortKeys || {})) {
+            const nid = normalizeSortKeyId(id);
+            if (!sortKeys[nid]) sortKeys[nid] = v;
+          }
+        }
+
+        for (const raw of list) {
+          if (!raw || !raw.name || !Array.isArray(raw.versions) || raw.versions.length === 0) continue;
+          let p = { ...raw };
+          if (canonicalNames.has(p.name)) {
+            const fixed = await canonicalPlugin(p);
+            if (!fixed) continue;
+            p = fixed;
+          }
+          if (typeof p.icon === 'string' && p.icon) p.iconSource = p.icon;
+          p.title = toLocalized(p.title, p.name);
+          p.description = toLocalized(p.description, p.name);
+
+          if (p.metadata && typeof p.metadata === 'object') {
+            p.metadata = { ...p.metadata };
+            const cat = p.metadata.category;
+            if (typeof cat !== 'string' || !cat) delete p.metadata.category;
+            if (p.metadata.sortKeys && typeof p.metadata.sortKeys === 'object') {
+              const normalized = {};
+              for (const [k, v] of Object.entries(p.metadata.sortKeys)) {
+                const nk = normalizeSortKeyId(k);
+                if (typeof v === 'number' && Number.isFinite(v)) normalized[nk] = v;
+                else if (v === null) normalized[nk] = v;
+              }
+              p.metadata.sortKeys = normalized;
+            }
+          }
+
+          const pkg = normPkg(p.name);
+          const repo = normRepo(p.repository?.url || p.repository || p.homepage || '');
+          if ((pkg && seenPkg.get(pkg)) || (repo && seenRepo.get(repo))) continue;
+          merged.push(p);
+          if (pkg) seenPkg.set(pkg, p);
+          if (repo) seenRepo.set(repo, p);
+        }
+
+        if (!sentPartial && merged.length > 0) {
+          sentPartial = true;
+          parentPort.postMessage({
+            partial: true,
+            cache: buildCache(merged, categories, labels, sortKeys, port),
+            stats
+          });
+        }
+      })
+      .catch((err) => {
+        stats[src.name] = { ok: false, count: 0, ms: Date.now() - t0, err: String(err?.message || err) };
+      })
+      .finally(() => {
+        pending--;
+        if (pending === 0) {
+          parentPort.postMessage({
+            cache: buildCache(merged, categories, labels, sortKeys, port),
+            stats
+          });
+        }
+      });
+  }
+})();
