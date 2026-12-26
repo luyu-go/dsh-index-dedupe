@@ -4,10 +4,11 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
-import { buildDetailsEntry, buildIconEntry } from './detail.js';
+import { buildDetailsEntry, buildIconEntry, pickLocalized, systemLanguage } from './detail.js';
 import { installFetchFallback } from './network.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const SYSTEM_LANGUAGE = systemLanguage();
 
 export const name = 'dsh-index-dedupe';
 export const reusable = true;
@@ -124,24 +125,31 @@ export function apply(ctx, userConfig = {}) {
     return cache.plugins.find(p => p.name === name) || null;
   }
 
-  async function getDetail(name) {
-    if (detailCache.has(name)) {
-      const entry = detailCache.get(name);
+  async function getDetail(name, language = SYSTEM_LANGUAGE) {
+    const lang = String(language || SYSTEM_LANGUAGE).trim().toLowerCase() || SYSTEM_LANGUAGE;
+    const cacheKey = `${lang}:${name}`;
+    if (detailCache.has(cacheKey)) {
+      const entry = detailCache.get(cacheKey);
       if (entry && typeof entry.then === 'function') return entry;
       return entry;
     }
     const plugin = findPlugin(name);
     if (!plugin) return null;
 
-    const promise = buildDetailsEntry(plugin, cfg.detailTimeoutMs, { includeIcon: false }).then((res) => {
-      detailCache.set(name, res);
+    const promise = buildDetailsEntry(plugin, cfg.detailTimeoutMs, { includeIcon: false, language: lang }).then((res) => {
+      detailCache.set(cacheKey, res);
       return res;
     }).catch(() => {
-      const fallback = { title: plugin.title, description: plugin.description, readme: '', icon: null };
-      detailCache.set(name, fallback);
+      const fallback = {
+        title: pickLocalized(plugin.title, lang, plugin.name),
+        description: pickLocalized(plugin.description, lang, ''),
+        readme: '',
+        icon: null
+      };
+      detailCache.set(cacheKey, fallback);
       return fallback;
     });
-    detailCache.set(name, promise);
+    detailCache.set(cacheKey, promise);
     return promise;
   }
 
@@ -396,7 +404,7 @@ export function apply(ctx, userConfig = {}) {
     }
     if (!plugin) return null;
     if (/(?:^|\/)readme(?:\.md|\.markdown)?$/i.test(rel)) {
-      const localUrl = `http://127.0.0.1:${localPort}/detail/${encodeURIComponent(plugin.name)}`;
+      const localUrl = `http://127.0.0.1:${localPort}/detail/${encodeURIComponent(plugin.name)}?lang=${encodeURIComponent(SYSTEM_LANGUAGE)}`;
       debugLog(`LOCAL ${plugin.name}`);
       return localUrl;
     }
@@ -515,18 +523,24 @@ export function apply(ctx, userConfig = {}) {
 
     if (url.pathname.startsWith('/detail/')) {
       const name = decodeURIComponent(url.pathname.slice('/detail/'.length));
+      const language = url.searchParams.get('lang')
+        || url.searchParams.get('language')
+        || req.headers['accept-language']?.split(',')[0]?.split(';')[0]?.trim()
+        || SYSTEM_LANGUAGE;
       debugLog(`DETAIL ${name}`);
       dropQueuedIcons();
       detailActive++;
       prioritizeIcon(name);
       try {
-        const detail = await getDetail(name);
+        const detail = await getDetail(name, language);
         if (!detail) {
           res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
           res.end('未找到插件');
           return;
         }
-        const md = detail.readme || `# ${(detail.title?.zh || detail.title?.en || name)}\n\n${(detail.description?.zh || detail.description?.en || '')}`;
+        const title = pickLocalized(detail.title, language, name);
+        const description = pickLocalized(detail.description, language, '');
+        const md = detail.readme || `# ${title}\n\n${description}`;
         res.writeHead(200, { 'content-type': 'text/markdown; charset=utf-8' });
         res.end(md);
       } catch (err) {
@@ -625,7 +639,7 @@ export function apply(ctx, userConfig = {}) {
               debugLog(`MARKET_LOCAL ${name}`);
               dropQueuedIcons();
               prioritizeIcon(name);
-              const detail = await getDetail(name);
+              const detail = await getDetail(name, language || SYSTEM_LANGUAGE);
               if (detail?.readme) {
                 await Promise.race([
                   getIcon(name),

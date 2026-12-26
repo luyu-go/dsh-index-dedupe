@@ -15,6 +15,84 @@ const ICON_PATHS = [
   'assets/icon.svg', 'assets/icon.png', 'assets/logo.svg', 'assets/logo.png'
 ];
 
+function normalizeLanguage(value) {
+  const tag = typeof value === 'string'
+    ? value.trim().toLowerCase().replace(/_/g, '-')
+    : '';
+  return /^[a-z]{2,8}(?:-[a-z0-9]{1,8})*$/.test(tag) ? tag : '';
+}
+
+export function systemLanguage() {
+  const candidates = [];
+  try { candidates.push(Intl.DateTimeFormat().resolvedOptions().locale); } catch {}
+  candidates.push(process.env.LC_ALL, process.env.LC_MESSAGES, process.env.LANG);
+  for (const candidate of candidates) {
+    const tag = normalizeLanguage(candidate);
+    if (tag) return tag;
+  }
+  return 'en';
+}
+
+function languageChain(language) {
+  const tag = normalizeLanguage(language) || systemLanguage();
+  const parts = tag.split('-');
+  const chain = parts.map((_, index) => parts.slice(0, parts.length - index).join('-'));
+  if (!chain.includes('en')) chain.push('en');
+  return [...new Set(chain)];
+}
+
+export function pickLocalized(value, language, fallback = '') {
+  if (typeof value === 'string') return value.trim() ? value : fallback;
+  if (!value || typeof value !== 'object') return fallback;
+  const texts = {};
+  for (const [key, text] of Object.entries(value)) {
+    if (typeof text === 'string' && text.trim()) {
+      texts[key.toLowerCase().replace(/_/g, '-')] = text;
+    }
+  }
+  for (const lang of languageChain(language)) {
+    if (texts[lang]) return texts[lang];
+    if (lang.startsWith('zh')) {
+      for (const alias of ['zh-cn', 'zh-hans', 'zh-sg', 'zh-hant', 'zh-tw']) {
+        if (texts[alias]) return texts[alias];
+      }
+    }
+    if (lang.startsWith('en')) {
+      for (const alias of ['en-us', 'en-gb']) if (texts[alias]) return texts[alias];
+    }
+  }
+  return texts.en || fallback;
+}
+
+function readmeCandidates(language) {
+  const preferred = [];
+  const add = name => { if (!preferred.includes(name)) preferred.push(name); };
+  for (const lang of languageChain(language)) {
+    if (lang === 'en') continue;
+    add(`README.${lang}.md`);
+    add(`README_${lang}.md`);
+    add(`README-${lang}.md`);
+    add(`README.${lang.replace(/-/g, '_')}.md`);
+    add(`README_${lang.replace(/-/g, '_')}.md`);
+    add(`readme.${lang}.md`);
+    if (lang === 'zh') {
+      for (const alias of ['zh-CN', 'zh-Hans', 'zh-TW', 'zh-Hant']) {
+        add(`README.${alias}.md`);
+        add(`README_${alias}.md`);
+        add(`README.${alias.replace(/-/g, '_')}.md`);
+        add(`readme.${alias}.md`);
+      }
+      add('README_CN.md');
+      add('README-cn.md');
+      add('README.zh_CN.md');
+    }
+  }
+  return {
+    preferred: preferred.slice(0, 10),
+    fallback: ['README.md', 'readme.md', 'README.markdown', 'Readme.md']
+  };
+}
+
 const failedCache = new Map();
 const FAIL_TTL = 5 * 60 * 1000;
 const sourceCooldown = new Map();
@@ -374,7 +452,7 @@ export async function buildIconEntry(plugin, timeoutMs = 4000) {
   return { icon };
 }
 
-export async function buildDetailsEntry(plugin, timeoutMs = 4000, { includeIcon = true } = {}) {
+export async function buildDetailsEntry(plugin, timeoutMs = 4000, { includeIcon = true, language = systemLanguage() } = {}) {
   const repoUrl = plugin.repository?.url || plugin.repository || plugin.homepage || '';
   const repo = parseRepo(repoUrl);
   if (!repo) {
@@ -387,23 +465,28 @@ export async function buildDetailsEntry(plugin, timeoutMs = 4000, { includeIcon 
   }
   const dir = repositoryDirectory(plugin);
 
-  const candidates = [
-    ['HEAD', 'README.md'],
-    ['HEAD', 'README.zh-CN.md'],
-    ['HEAD', 'readme.md'],
-    ['HEAD', 'README.zh.md'],
-    ['main', 'README.md'],
-    ['master', 'README.md']
-  ];
   let found = null;
   const deadline = Date.now() + timeoutMs;
-  for (const [branch, name] of candidates) {
+  const candidates = readmeCandidates(language);
+  const probe = names => firstOf(names.map(name => {
     const remaining = deadline - Date.now();
-    if (remaining <= 0) break;
-    const readme = await tryRawText(repo.owner, repo.repo, branch, inRepo(dir, name), Math.min(timeoutMs, remaining));
-    if (readme) {
-      found = { branch, readme };
-      break;
+    if (remaining <= 0) return Promise.resolve(null);
+    return tryRawText(repo.owner, repo.repo, 'HEAD', inRepo(dir, name), Math.min(timeoutMs, remaining));
+  }));
+  if (candidates.preferred.length) {
+    const readme = await probe(candidates.preferred);
+    if (readme) found = { branch: 'HEAD', readme };
+  }
+  if (!found) {
+    const readme = await probe(candidates.fallback);
+    if (readme) found = { branch: 'HEAD', readme };
+  }
+  if (!found) {
+    for (const branch of ['main', 'master']) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      const readme = await tryRawText(repo.owner, repo.repo, branch, inRepo(dir, 'README.md'), Math.min(timeoutMs, remaining));
+      if (readme) { found = { branch, readme }; break; }
     }
   }
   if (found) {
@@ -417,7 +500,8 @@ export async function buildDetailsEntry(plugin, timeoutMs = 4000, { includeIcon 
   }
 
   const raw = `https://raw.githubusercontent.com/${repo.owner}/${repo.repo}/HEAD/${inRepo(dir, 'README.md')}`;
-  const fallbackTitle = plugin.title?.zh || plugin.title?.en || plugin.name;
+  const fallbackTitle = pickLocalized(plugin.title, language, plugin.name);
+  const chinese = (normalizeLanguage(language) || systemLanguage()).startsWith('zh');
   const links = [
     `https://cdn.crashmc.com/${raw}`,
     `https://gh-proxy.org/${raw}`,
@@ -429,9 +513,9 @@ export async function buildDetailsEntry(plugin, timeoutMs = 4000, { includeIcon 
     readme: [
       `# ${fallbackTitle}`,
       '',
-      'README 暂时没直接取到，可以点下面的镜像链接打开：',
+      chinese ? 'README 暂时没直接取到，可以点下面的镜像链接打开：' : 'README could not be loaded directly. Try one of these mirrors:',
       '',
-      ...links.map((link, index) => `- [镜像 ${index + 1}](${link})`)
+      ...links.map((link, index) => chinese ? `- [镜像 ${index + 1}](${link})` : `- [Mirror ${index + 1}](${link})`)
     ].join('\n'),
     icon: includeIcon ? await findIcon(repo.owner, repo.repo, 'HEAD', timeoutMs, dir) : null
   };

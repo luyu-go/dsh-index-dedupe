@@ -77,16 +77,31 @@ function normRepo(s) {
   return m ? `github:${m[1]}/${m[2]}` : v;
 }
 
-function toLocalized(val, fallback) {
-  if (val && typeof val === 'object') {
-    const en = typeof val.en === 'string' && val.en.trim() ? val.en.trim() : '';
-    const zh = typeof val.zh === 'string' && val.zh.trim() ? val.zh.trim() : '';
-    if (en && zh) return { ...val, en, zh };
-    if (en && !zh) return { ...val, en, zh: en };
-    if (zh && !en) return { ...val, en: zh, zh };
+function localizedValues(val) {
+  if (typeof val === 'string' && val.trim()) return { en: val.trim() };
+  if (!val || typeof val !== 'object') return {};
+  const out = {};
+  for (const [key, text] of Object.entries(val)) {
+    if (typeof text !== 'string' || !text.trim()) continue;
+    const lang = key.toLowerCase().replace(/_/g, '-');
+    if (!/^[a-z]{2,8}(?:-[a-z0-9]{1,8})*$/.test(lang)) continue;
+    out[lang] = text.trim();
   }
-  if (typeof val === 'string' && val.trim()) return { en: val.trim(), zh: val.trim() };
-  return { en: fallback, zh: fallback };
+  return out;
+}
+
+function toLocalized(val, fallback) {
+  const source = localizedValues(val);
+  const en = source.en || source['en-us'] || source['en-gb'];
+  const zh = source.zh || source['zh-cn'] || source['zh-hans'] || source['zh-sg'] || source['zh-hant'] || source['zh-tw'];
+  const out = { ...source };
+  out.en = en || zh || fallback;
+  if (zh) out.zh = zh;
+  return out;
+}
+
+function mergeLocalized(first, second, fallback) {
+  return toLocalized({ ...localizedValues(first), ...localizedValues(second) }, fallback);
 }
 
 function normalizeSortKeyId(id) {
@@ -237,7 +252,12 @@ async function fetchSourceJson(url) {
 
           const pkg = normPkg(p.name);
           const repo = normRepo(p.repository?.url || p.repository || p.homepage || '');
-          if ((pkg && seenPkg.get(pkg)) || (repo && seenRepo.get(repo))) continue;
+          const previous = (pkg && seenPkg.get(pkg)) || (repo && seenRepo.get(repo));
+          if (previous) {
+            previous.title = mergeLocalized(previous.title, p.title, previous.name);
+            previous.description = mergeLocalized(previous.description, p.description, previous.name);
+            continue;
+          }
           merged.push(p);
           if (pkg) seenPkg.set(pkg, p);
           if (repo) seenRepo.set(repo, p);
