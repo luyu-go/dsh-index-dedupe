@@ -69,32 +69,28 @@ function readmeCandidates(language) {
   const add = name => { if (!preferred.includes(name)) preferred.push(name); };
   for (const lang of languageChain(language)) {
     if (lang === 'en') continue;
-    add(`README.${lang}.md`);
-    add(`README_${lang}.md`);
-    add(`README-${lang}.md`);
-    add(`README.${lang.replace(/-/g, '_')}.md`);
-    add(`README_${lang.replace(/-/g, '_')}.md`);
-    add(`readme.${lang}.md`);
-    if (lang === 'zh') {
-      for (const alias of ['zh-CN', 'zh-Hans', 'zh-TW', 'zh-Hant']) {
+    if (lang.startsWith('zh')) {
+      const variants = lang === 'zh'
+        ? ['zh-CN', 'zh', 'zh_CN', 'zh-Hans', 'zh-TW', 'CN']
+        : [lang, lang.replace('-', '_'), 'zh-CN', 'zh', 'zh-Hans', 'CN'];
+      for (const alias of variants) {
         add(`README.${alias}.md`);
         add(`README_${alias}.md`);
-        add(`README.${alias.replace(/-/g, '_')}.md`);
-        add(`readme.${alias}.md`);
       }
-      add('README_CN.md');
-      add('README-cn.md');
-      add('README.zh_CN.md');
+    } else {
+      add(`README.${lang}.md`);
+      add(`README_${lang}.md`);
+      add(`README-${lang}.md`);
     }
   }
   return {
-    preferred: preferred.slice(0, 10),
-    fallback: ['README.md', 'readme.md', 'README.markdown', 'Readme.md']
+    preferred: preferred.slice(0, 6),
+    fallback: ['README.md', 'readme.md', 'README.markdown']
   };
 }
 
 const failedCache = new Map();
-const FAIL_TTL = 5 * 60 * 1000;
+const FAIL_TTL = 30 * 1000;
 const sourceCooldown = new Map();
 let mirrorCursor = 0;
 let npmCursor = 0;
@@ -222,14 +218,14 @@ function iconUrls(owner, repo, branch, file) {
   return mirror ? [`${mirror}${raw}`] : [];
 }
 
-async function tryRawText(owner, repo, branch, file, timeoutMs) {
+async function tryRawText(owner, repo, branch, file, timeoutMs, allowExtra = true) {
   const key = `${owner}/${repo}/${branch}/${file}`;
   const failedAt = failedCache.get(key);
   if (failedAt && Date.now() - failedAt < FAIL_TTL) return null;
 
   const primary = rawUrls(owner, repo, branch, file);
   let text = await firstOf(primary.map(url => fetchText(url, timeoutMs)));
-  if (!text) {
+  if (!text && allowExtra) {
     const [mirror] = nextMirrors(1);
     const extra = mirror
       ? `${mirror}https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${file}`
@@ -468,13 +464,14 @@ export async function buildDetailsEntry(plugin, timeoutMs = 4000, { includeIcon 
   let found = null;
   const deadline = Date.now() + timeoutMs;
   const candidates = readmeCandidates(language);
-  const probe = names => firstOf(names.map(name => {
-    const remaining = deadline - Date.now();
+  const probe = (names, until = deadline, allowExtra = true) => firstOf(names.map(name => {
+    const remaining = until - Date.now();
     if (remaining <= 0) return Promise.resolve(null);
-    return tryRawText(repo.owner, repo.repo, 'HEAD', inRepo(dir, name), Math.min(timeoutMs, remaining));
+    return tryRawText(repo.owner, repo.repo, 'HEAD', inRepo(dir, name), Math.min(timeoutMs, remaining), allowExtra);
   }));
   if (candidates.preferred.length) {
-    const readme = await probe(candidates.preferred);
+    const localizedUntil = Math.min(deadline, Date.now() + Math.min(1800, timeoutMs));
+    const readme = await probe(candidates.preferred, localizedUntil, false);
     if (readme) found = { branch: 'HEAD', readme };
   }
   if (!found) {
@@ -517,6 +514,7 @@ export async function buildDetailsEntry(plugin, timeoutMs = 4000, { includeIcon 
       '',
       ...links.map((link, index) => chinese ? `- [镜像 ${index + 1}](${link})` : `- [Mirror ${index + 1}](${link})`)
     ].join('\n'),
-    icon: includeIcon ? await findIcon(repo.owner, repo.repo, 'HEAD', timeoutMs, dir) : null
+    icon: includeIcon ? await findIcon(repo.owner, repo.repo, 'HEAD', timeoutMs, dir) : null,
+    missing: true
   };
 }

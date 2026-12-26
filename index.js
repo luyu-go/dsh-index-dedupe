@@ -137,7 +137,8 @@ export function apply(ctx, userConfig = {}) {
     if (!plugin) return null;
 
     const promise = buildDetailsEntry(plugin, cfg.detailTimeoutMs, { includeIcon: false, language: lang }).then((res) => {
-      detailCache.set(cacheKey, res);
+      if (res?.missing) detailCache.delete(cacheKey);
+      else detailCache.set(cacheKey, res);
       return res;
     }).catch(() => {
       const fallback = {
@@ -146,7 +147,7 @@ export function apply(ctx, userConfig = {}) {
         readme: '',
         icon: null
       };
-      detailCache.set(cacheKey, fallback);
+      detailCache.delete(cacheKey);
       return fallback;
     });
     detailCache.set(cacheKey, promise);
