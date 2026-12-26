@@ -84,13 +84,28 @@ function readmeCandidates(language) {
     }
   }
   return {
-    preferred: preferred.slice(0, 6),
-    fallback: ['README.md', 'readme.md', 'README.markdown']
+    preferred,
+    fallback: ['README.md', 'readme.md', 'README.markdown', 'Readme.md']
   };
+}
+
+function chooseReadmeName(names, language) {
+  const byLower = new Map();
+  for (const name of names) {
+    if (typeof name === 'string' && !name.includes('/')) byLower.set(name.toLowerCase(), name);
+  }
+  const candidates = readmeCandidates(language);
+  for (const candidate of [...candidates.preferred, ...candidates.fallback]) {
+    const hit = byLower.get(candidate.toLowerCase());
+    if (hit) return hit;
+  }
+  return [...byLower.values()].find(name => /^readme(?:\.[^/]+)?\.md$/i.test(name)) || null;
 }
 
 const failedCache = new Map();
 const FAIL_TTL = 30 * 1000;
+const listingCache = new Map();
+const LISTING_TTL = 10 * 60 * 1000;
 const sourceCooldown = new Map();
 let mirrorCursor = 0;
 let npmCursor = 0;
@@ -132,6 +147,36 @@ function parseRepo(url) {
   const m = url.match(/github\.com[/:]([^/]+)\/([^/#?\s]+)/i);
   if (!m) return null;
   return { owner: m[1], repo: m[2].replace(/\.git$/i, '') };
+}
+
+async function listRepoFiles(owner, repo, dir, timeoutMs) {
+  const key = `${owner}/${repo}/${dir}`.toLowerCase();
+  const cached = listingCache.get(key);
+  if (cached && Date.now() - cached.at < LISTING_TTL) return cached.promise;
+  const encodedDir = dir.split('/').filter(Boolean).map(encodeURIComponent).join('/');
+  const url = `https://api.github.com/repos/${owner}/${repo}/contents${encodedDir ? `/${encodedDir}` : ''}`;
+  const headers = {
+    accept: 'application/vnd.github+json',
+    'user-agent': 'dsh-index-dedupe/1.6'
+  };
+  const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN;
+  if (token) headers.authorization = `Bearer ${token}`;
+  const promise = (async () => {
+    try {
+      const res = await fetch(url, {
+        headers,
+        signal: AbortSignal.timeout(Math.max(1000, Math.min(timeoutMs, 5000)))
+      });
+      if (!res.ok) return null;
+      const data = await res.json();
+      if (!Array.isArray(data)) return null;
+      return data.filter(item => item?.type === 'file' && typeof item.name === 'string').map(item => item.name);
+    } catch {
+      return null;
+    }
+  })();
+  listingCache.set(key, { at: Date.now(), promise });
+  return promise;
 }
 
 async function fetchText(url, timeoutMs) {
@@ -207,8 +252,7 @@ function rawUrls(owner, repo, branch, file) {
   if (healthyBases(['https://cdn.jsdelivr.net/']).length) {
     urls.push(`https://cdn.jsdelivr.net/gh/${owner}/${repo}@${branch}/${file}`);
   }
-  const [mirror] = primaryMirrors();
-  if (mirror) urls.push(`${mirror}${raw}`);
+  for (const mirror of primaryMirrors().slice(0, 2)) urls.push(`${mirror}${raw}`);
   return urls;
 }
 
@@ -463,20 +507,20 @@ export async function buildDetailsEntry(plugin, timeoutMs = 4000, { includeIcon 
 
   let found = null;
   const deadline = Date.now() + timeoutMs;
-  const candidates = readmeCandidates(language);
-  const probe = (names, until = deadline, allowExtra = true) => firstOf(names.map(name => {
-    const remaining = until - Date.now();
-    if (remaining <= 0) return Promise.resolve(null);
-    return tryRawText(repo.owner, repo.repo, 'HEAD', inRepo(dir, name), Math.min(timeoutMs, remaining), allowExtra);
-  }));
-  if (candidates.preferred.length) {
-    const localizedUntil = Math.min(deadline, Date.now() + Math.min(1800, timeoutMs));
-    const readme = await probe(candidates.preferred, localizedUntil, false);
-    if (readme) found = { branch: 'HEAD', readme };
-  }
-  if (!found) {
-    const readme = await probe(candidates.fallback);
-    if (readme) found = { branch: 'HEAD', readme };
+  const readDirect = async name => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0 || !name) return null;
+    return tryRawText(repo.owner, repo.repo, 'HEAD', inRepo(dir, name), Math.min(timeoutMs, remaining));
+  };
+  // One directory listing tells us the exact README filename; avoid guessing candidates.
+  const files = await listRepoFiles(repo.owner, repo.repo, dir, timeoutMs);
+  const targetName = files ? chooseReadmeName(files, language) : 'README.md';
+  const readme = await readDirect(targetName);
+  if (readme) found = { branch: 'HEAD', readme };
+  if (!found && targetName && targetName.toLowerCase() !== 'readme.md') {
+    const plain = files ? files.find(name => name.toLowerCase() === 'readme.md') : 'README.md';
+    const fallback = await readDirect(plain);
+    if (fallback) found = { branch: 'HEAD', readme: fallback };
   }
   if (!found) {
     for (const branch of ['main', 'master']) {
