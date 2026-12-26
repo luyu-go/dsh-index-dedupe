@@ -108,6 +108,12 @@ http://127.0.0.1:37921/detail/%40everos-ai%2Fdsh-plugin
 - Some mirrors may rate-limit or time out; requests are switched or briefly cooled down automatically.
 - This plugin does not bypass DSH installation confirmation or security policies.
 
+## Support
+
+If this plugin is useful to you, you can support development and API costs by scanning the WeChat QR code below.
+
+![WeChat donation QR code](wx.jpg)
+
 ## 中文
 
 见 [README.zh-CN.md](README.zh-CN.md).
