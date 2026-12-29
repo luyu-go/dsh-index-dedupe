@@ -34,6 +34,18 @@ function expandSourceUrls(input) {
       for (const host of ['cdn.jsdelivr.net', 'fastly.jsdelivr.net', 'gcore.jsdelivr.net', 'testingcf.jsdelivr.net']) {
         urls.add(`https://${host}${parsed.pathname}${parsed.search}`);
       }
+      const match = parsed.pathname.match(/^\/gh\/([^/]+)\/([^/@]+)@([^/]+)\/(.+)$/);
+      if (match) raw = `https://raw.githubusercontent.com/${match[1]}/${match[2]}/${match[3]}/${match[4]}`;
+    }
+    if (/(^|\.)jsdelivr\.net$/i.test(parsed.hostname) && parsed.pathname.startsWith('/npm/')) {
+      const match = parsed.pathname.match(/^\/npm\/(@[^/]+\/[^/@]+|[^/@]+)(?:@([^/]+))?\/(.+)$/);
+      if (match) {
+        const pkg = match[1];
+        const version = match[2];
+        const rest = match[3];
+        urls.add(`https://unpkg.com/${pkg}${version ? `@${version}` : ''}/${rest}`);
+        urls.add(`https://registry.npmmirror.com/${pkg}/${version || 'latest'}/files/${rest}`);
+      }
     }
   } catch {}
   if (raw) {
