@@ -43,10 +43,16 @@ window.__ModuleLoader__.load({
       return results.filter(Boolean).sort((left, right) => right.port - left.port)[0]?.base || null;
     }
 
-    function onPluginsPage() {
+    function onDiscoverPage() {
       try {
-        const body = document.body?.innerText || '';
-        return /发现|Discover/.test(body) && /已安装|Installed/.test(body);
+        const labels = [...document.querySelectorAll('[data-plugin-header-part="tabs"] [data-text], [data-plugin-header-part="tabs"] [role="tab"], [role="tab"]')];
+        const tabs = labels.map(label => label.closest('[role="tab"],button') || label).filter((tab, index, all) => all.indexOf(tab) === index);
+        const discover = tabs.find(tab => /^(发现|Discover)$/i.test(String(tab.getAttribute?.('data-text') || tab.textContent || '').trim()));
+        if (!discover) return false;
+        return discover.getAttribute('aria-selected') === 'true'
+          || discover.getAttribute('data-state') === 'active'
+          || discover.getAttribute('aria-current') === 'page'
+          || /(?:^|\s)(?:active|selected)(?:\s|$)/i.test(String(discover.className || ''));
       } catch {
         return false;
       }
@@ -66,7 +72,6 @@ window.__ModuleLoader__.load({
           if (!alive) return;
           const data = activeBase ? await getJson(`${activeBase}/sources`, 1800) : null;
           if (!alive) return;
-          setVisible(onPluginsPage());
           if (!data) activeBase = null;
           setState({ loading: false, data });
         }
@@ -74,6 +79,29 @@ window.__ModuleLoader__.load({
         const timer = setInterval(load, 4000);
         return () => { alive = false; clearInterval(timer); };
       }, [nonce]);
+
+      useEffect(() => {
+        let last = false;
+        const sync = () => {
+          const next = onDiscoverPage();
+          if (next === last) return;
+          last = next;
+          setVisible(next);
+          if (!next) setOpen(false);
+        };
+        sync();
+        const observer = new MutationObserver(sync);
+        observer.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['aria-selected', 'aria-current', 'data-state', 'class'] });
+        const timer = setInterval(sync, 150);
+        window.addEventListener('popstate', sync);
+        window.addEventListener('hashchange', sync);
+        return () => {
+          observer.disconnect();
+          clearInterval(timer);
+          window.removeEventListener('popstate', sync);
+          window.removeEventListener('hashchange', sync);
+        };
+      }, []);
 
       const t = text();
       const data = state.data;
