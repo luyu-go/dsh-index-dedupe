@@ -83,7 +83,7 @@ window.__ModuleLoader__.load({
       const border = '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.22))';
       if (!visible) return null;
       const panel = h('section', {
-        style: { position: 'fixed', right: 20, bottom: 20, zIndex: 9998, width: 'min(380px, calc(100vw - 40px))', maxHeight: '62vh', overflow: 'auto', padding: '14px 16px 16px', borderRadius: 12, background: 'var(--dsw-alias-bg-module-platform, #fff)', color: 'var(--dsw-alias-label-primary, #1f2937)', boxShadow: '0 12px 36px rgba(0,0,0,.22)', border }
+        style: { position: 'fixed', right: 20, bottom: 20, zIndex: 9998, pointerEvents: 'auto', width: 'min(380px, calc(100vw - 40px))', maxHeight: '62vh', overflow: 'auto', padding: '14px 16px 16px', borderRadius: 12, background: 'var(--dsw-alias-bg-module-platform, #fff)', color: 'var(--dsw-alias-label-primary, #1f2937)', boxShadow: '0 12px 36px rgba(0,0,0,.22)', border }
       },
         h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 } },
           h('div', { style: { fontSize: 13, fontWeight: 600 } }, `${t.title} · ${loaded}/${sources.length}`),
@@ -118,7 +118,7 @@ window.__ModuleLoader__.load({
       return open ? panel : h('button', {
         type: 'button',
         onClick: () => setOpen(true),
-        style: { position: 'fixed', right: 20, bottom: 20, zIndex: 9998, border: border, borderRadius: 999, padding: '8px 13px', background: 'var(--dsw-alias-bg-module-platform, #fff)', color: 'var(--dsw-alias-label-primary, #1f2937)', boxShadow: '0 6px 20px rgba(0,0,0,.18)', cursor: 'pointer', font: 'inherit', fontSize: 12 }
+        style: { position: 'fixed', right: 20, bottom: 20, zIndex: 9998, pointerEvents: 'auto', border: border, borderRadius: 999, padding: '8px 13px', background: 'var(--dsw-alias-bg-module-platform, #fff)', color: 'var(--dsw-alias-label-primary, #1f2937)', boxShadow: '0 6px 20px rgba(0,0,0,.18)', cursor: 'pointer', font: 'inherit', fontSize: 12, whiteSpace: 'nowrap' }
       }, `${t.title} · ${loaded}/${sources.length}`);
     }
 
