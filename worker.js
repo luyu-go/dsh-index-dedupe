@@ -27,8 +27,15 @@ function expandSourceUrls(input) {
       if (parts.length >= 2) {
         const user = parts.shift();
         const repo = parts.shift();
-        raw = `https://raw.githubusercontent.com/${user}/${repo}/main/${parts.join('/')}`;
+        const rest = parts.join('/');
+        raw = `https://raw.githubusercontent.com/${user}/${repo}/main/${rest}`;
+        urls.add(`https://api.github.com/repos/${user}/${repo}/contents/${rest}`);
+        urls.add(`https://cdn.jsdelivr.net/gh/${user}/${repo}@main/${rest}`);
+        urls.add(`https://cdn.jsdelivr.net/gh/${user}/${repo}@master/${rest}`);
       }
+    }
+    if (/^dsh\.works$/i.test(parsed.hostname) && parsed.pathname.includes('/market/index.json')) {
+      raw = 'https://raw.githubusercontent.com/dshworks/awesome-dsh-plugins/main/docs/market/index.json';
     }
     if (/(^|\.)jsdelivr\.net$/i.test(parsed.hostname) && parsed.pathname.startsWith('/gh/')) {
       for (const host of ['cdn.jsdelivr.net', 'fastly.jsdelivr.net', 'gcore.jsdelivr.net', 'testingcf.jsdelivr.net']) {
@@ -55,9 +62,9 @@ function expandSourceUrls(input) {
   return [...urls];
 }
 
-async function fetchJson(url) {
+async function fetchJson(url, overrideTimeout) {
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const timer = setTimeout(() => ctrl.abort(), overrideTimeout || timeoutMs);
   const candidates = expandSourceUrls(url);
   try {
     const attempts = candidates.map(async candidate => {
@@ -67,7 +74,10 @@ async function fetchJson(url) {
         headers: { accept: 'application/json', 'user-agent': 'dsh-index-dedupe/1.6' }
       });
       if (!res.ok) throw new Error(`HTTP ${res.status} ${candidate}`);
-      const data = await res.json();
+      let data = await res.json();
+      if (data?.content && data?.encoding === 'base64') {
+        try { data = JSON.parse(Buffer.from(String(data.content).replace(/\s+/g, ''), 'base64').toString('utf8')); } catch {}
+      }
       if (!data || typeof data !== 'object' || !Array.isArray(data.plugins)) throw new Error(`Not an index: ${candidate}`);
       return data;
     });
@@ -235,13 +245,13 @@ function buildCache(merged, categories, labels, sortKeys, port) {
 
 const sourceFetchers = [];
 let activeSourceFetches = 0;
-async function fetchSourceJson(url) {
+async function fetchSourceJson(url, overrideTimeout) {
   if (activeSourceFetches >= 4) {
     await new Promise(resolve => sourceFetchers.push(resolve));
   }
   activeSourceFetches++;
   try {
-    return await fetchJson(url);
+    return await fetchJson(url, overrideTimeout);
   } finally {
     activeSourceFetches--;
     const next = sourceFetchers.shift();
@@ -267,7 +277,12 @@ async function fetchSourceJson(url) {
 
   for (const src of sources) {
     const t0 = Date.now();
-    fetchSourceJson(src.url)
+      const sourceTimeout = /dsh\.works/.test(src.url)
+        ? Math.max(timeoutMs, 45000)
+        : /github\.io|jsdelivr\.net/.test(src.url)
+          ? Math.max(timeoutMs, 25000)
+          : timeoutMs;
+      fetchSourceJson(src.url, sourceTimeout)
       .then(async (data) => {
         const list = Array.isArray(data?.plugins) ? data.plugins : [];
         stats[src.name] = { ok: true, count: list.length, ms: Date.now() - t0, err: null };
