@@ -389,11 +389,22 @@ export function apply(ctx, userConfig = {}) {
     try {
       const listed = marketRef.listIndexes() || [];
       const urls = listed.map(item => typeof item === 'string' ? item : item?.url).filter(Boolean);
-      if (urls.includes(target)) {
+      const isOwnLocal = value => {
+        try {
+          const parsed = new URL(value);
+          const port = Number(parsed.port);
+          return /^(127\.0\.0\.1|localhost)$/.test(parsed.hostname) && parsed.pathname === '/index.json' && port >= cfg.port && port <= cfg.port + 20;
+        } catch {
+          return false;
+        }
+      };
+      const others = urls.filter(url => !isOwnLocal(url));
+      const next = [...others, target];
+      if (urls.length === next.length && urls.every((url, index) => url === next[index])) {
         autoFillAttempts = 12;
         return;
       }
-      await marketRef.setIndexes([...urls, target]);
+      await marketRef.setIndexes(next);
       autoFillAttempts = 12;
       debugLog(`DISCOVER_FILLED ${target}`);
     } catch (error) {

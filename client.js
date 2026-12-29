@@ -4,7 +4,7 @@ window.__ModuleLoader__.load({
     const React = require('react');
     const h = React.createElement;
     const { useEffect, useState } = React;
-    const PORTS = Array.from({ length: 21 }, (_, index) => 37921 + index);
+    const PORTS = Array.from({ length: 60 }, (_, index) => 37921 + index);
     const isZh = () => /^zh/i.test(document.documentElement.lang || navigator.language || 'zh');
     const text = () => isZh()
       ? {
@@ -36,15 +36,27 @@ window.__ModuleLoader__.load({
 
     async function findBase() {
       const results = await Promise.all(PORTS.map(async port => {
-        const health = await getJson(`http://127.0.0.1:${port}/health`, 700);
-        return health?.ok ? `http://127.0.0.1:${port}` : null;
+        const base = `http://127.0.0.1:${port}`;
+        const sources = await getJson(`${base}/sources`, 1000);
+        return sources && Array.isArray(sources.sources) ? { base, port } : null;
       }));
-      return results.find(Boolean) || null;
+      return results.filter(Boolean).sort((left, right) => right.port - left.port)[0]?.base || null;
+    }
+
+    function onPluginsPage() {
+      try {
+        const body = document.body?.innerText || '';
+        return /发现|Discover/.test(body) && /已安装|Installed/.test(body);
+      } catch {
+        return false;
+      }
     }
 
     function SourcesPanel() {
       const [state, setState] = useState({ loading: true, data: null });
       const [nonce, setNonce] = useState(0);
+      const [open, setOpen] = useState(false);
+      const [visible, setVisible] = useState(false);
 
       useEffect(() => {
         let alive = true;
@@ -54,6 +66,7 @@ window.__ModuleLoader__.load({
           if (!alive) return;
           const data = activeBase ? await getJson(`${activeBase}/sources`, 1800) : null;
           if (!alive) return;
+          setVisible(onPluginsPage());
           if (!data) activeBase = null;
           setState({ loading: false, data });
         }
@@ -68,21 +81,20 @@ window.__ModuleLoader__.load({
       const loaded = sources.filter(source => source.status === 'loaded').length;
       const muted = 'var(--dsw-alias-label-secondary, #6b7280)';
       const border = '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.22))';
-      return h('section', { style: { padding: '18px 0 32px', maxWidth: 900, color: 'var(--dsw-alias-label-primary, #1f2937)' } },
-        h('div', { style: { display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 16 } },
-          h('div', null,
-            h('h2', { style: { margin: 0, fontSize: 18, fontWeight: 600 } }, t.title),
-            h('div', { style: { marginTop: 5, fontSize: 13, color: muted } }, t.subtitle)
-          ),
-          h('button', {
-            type: 'button',
-            onClick: () => { setState({ loading: true, data: null }); setNonce(value => value + 1); },
-            style: { border: border, borderRadius: 8, padding: '6px 11px', background: 'transparent', color: 'inherit', cursor: 'pointer', font: 'inherit', fontSize: 12 }
-          }, t.scan)
+      if (!visible) return null;
+      const panel = h('section', {
+        style: { position: 'fixed', right: 20, bottom: 20, zIndex: 9998, width: 'min(380px, calc(100vw - 40px))', maxHeight: '62vh', overflow: 'auto', padding: '14px 16px 16px', borderRadius: 12, background: 'var(--dsw-alias-bg-module-platform, #fff)', color: 'var(--dsw-alias-label-primary, #1f2937)', boxShadow: '0 12px 36px rgba(0,0,0,.22)', border }
+      },
+        h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 } },
+          h('div', { style: { fontSize: 13, fontWeight: 600 } }, `${t.title} · ${loaded}/${sources.length}`),
+          h('div', { style: { display: 'flex', gap: 8 } },
+            h('button', { type: 'button', onClick: () => { setState({ loading: true, data: null }); setNonce(value => value + 1); }, style: { border: 0, background: 'transparent', color: muted, cursor: 'pointer', font: 'inherit', fontSize: 12 } }, t.scan),
+            h('button', { type: 'button', onClick: () => setOpen(false), 'aria-label': '收起', style: { border: 0, background: 'transparent', color: muted, cursor: 'pointer', font: 'inherit', fontSize: 16, lineHeight: 1 } }, '×')
+          )
         ),
         !state.loading && !data
-          ? h('div', { style: { marginTop: 20, color: muted, fontSize: 13 } }, t.unreachable)
-          : h('div', { style: { marginTop: 16 } },
+          ? h('div', { style: { marginTop: 14, color: muted, fontSize: 13 } }, t.unreachable)
+          : h('div', { style: { marginTop: 10 } },
               h('div', { style: { fontSize: 13, color: muted, marginBottom: 8 } }, t.summary(loaded, sources.length, data?.total ?? 0)),
               sources.map(source => {
                 const color = source.status === 'loaded' ? '#22a06b' : source.status === 'failed' ? '#d94a4a' : '#c48a1c';
@@ -103,17 +115,21 @@ window.__ModuleLoader__.load({
               })
             )
       );
+      return open ? panel : h('button', {
+        type: 'button',
+        onClick: () => setOpen(true),
+        style: { position: 'fixed', right: 20, bottom: 20, zIndex: 9998, border: border, borderRadius: 999, padding: '8px 13px', background: 'var(--dsw-alias-bg-module-platform, #fff)', color: 'var(--dsw-alias-label-primary, #1f2937)', boxShadow: '0 6px 20px rgba(0,0,0,.18)', cursor: 'pointer', font: 'inherit', fontSize: 12 }
+      }, `${t.title} · ${loaded}/${sources.length}`);
     }
 
     return {
       inject: ['slots'],
       apply(ctx) {
         if (!ctx?.slots?.inject || !ctx?.slots?.register) return;
-        ctx.slots.inject('plugins.tab', () => ctx.slots.register({
-          name: 'plugins.tab',
-          id: 'dsh-index-dedupe-sources',
-          order: 20,
-          label: () => text().tab
+        ctx.slots.inject('shell.overlay', () => ctx.slots.register({
+          name: 'shell.overlay',
+          id: 'dsh-index-dedupe-status',
+          order: 100
         }, SourcesPanel));
       }
     };
