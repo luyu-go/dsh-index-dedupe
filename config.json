@@ -19,6 +19,8 @@
     { "name": "shihaoshen-market-ghproxy", "url": "https://gh-proxy.org/https://raw.githubusercontent.com/ShihaoShenCreator/dsh-plugin-market/refs/heads/main/index.json" },
     { "name": "aaamechanic-market", "url": "https://aaamechanic.github.io/dsh-plugin-market/index.json" },
     { "name": "zhushaochun-market", "url": "https://zhushaochun.github.io/dsh-plugin-index/index.json" },
-    { "name": "dshworks-market", "url": "https://dsh.works/awesome-dsh-plugins/market/index.json" }
+    { "name": "dshworks-market", "url": "https://dsh.works/awesome-dsh-plugins/market/index.json" },
+    { "name": "shihaoshen-market-raw", "url": "https://raw.githubusercontent.com/ShihaoShenCreator/dsh-plugin-market/main/index.json" },
+    { "name": "ishawnwang-market-jsdelivr", "url": "https://cdn.jsdelivr.net/gh/iShawnWang/dsh-market@main/market/index.json" }
   ]
 }

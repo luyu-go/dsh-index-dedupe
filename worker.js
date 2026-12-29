@@ -4,18 +4,69 @@ const { sources, timeoutMs, port, npmCanonical = [] } = workerData || { sources:
 const canonicalNames = new Set(Array.isArray(npmCanonical) ? npmCanonical : []);
 const canonicalCache = new Map();
 
+const SOURCE_PROXIES = [
+  'https://cdn.crashmc.com/',
+  'https://gh-proxy.org/',
+  'https://gh.monlor.com/',
+  'https://gh-proxy.com/',
+  'https://gh.llkk.cc/'
+];
+
+function expandSourceUrls(input) {
+  const urls = new Set([input]);
+  let direct = String(input || '').trim();
+  for (let i = 0; i < 2; i++) {
+    direct = direct.replace(/^https?:\/\/(?:cdn\.crashmc\.com|gh-proxy\.org|gh\.monlor\.com|gh-proxy\.com|gh\.llkk\.cc|ghproxy\.net|ghproxy\.com)\//i, '');
+  }
+  let raw = '';
+  try {
+    const parsed = new URL(direct);
+    if (/^raw\.githubusercontent\.com$/i.test(parsed.hostname)) raw = parsed.href;
+    if (/\.github\.io$/i.test(parsed.hostname)) {
+      const parts = parsed.pathname.split('/').filter(Boolean);
+      if (parts.length >= 2) {
+        const user = parts.shift();
+        const repo = parts.shift();
+        raw = `https://raw.githubusercontent.com/${user}/${repo}/main/${parts.join('/')}`;
+      }
+    }
+    if (/(^|\.)jsdelivr\.net$/i.test(parsed.hostname) && parsed.pathname.startsWith('/gh/')) {
+      for (const host of ['cdn.jsdelivr.net', 'fastly.jsdelivr.net', 'gcore.jsdelivr.net', 'testingcf.jsdelivr.net']) {
+        urls.add(`https://${host}${parsed.pathname}${parsed.search}`);
+      }
+    }
+  } catch {}
+  if (raw) {
+    urls.add(raw);
+    for (const proxy of SOURCE_PROXIES) urls.add(proxy + raw);
+  }
+  return [...urls];
+}
+
 async function fetchJson(url) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const candidates = expandSourceUrls(url);
   try {
-    const res = await fetch(url, {
-      signal: ctrl.signal,
-      headers: { accept: 'application/json', 'user-agent': 'dsh-index-dedupe/1.6' }
+    const attempts = candidates.map(async candidate => {
+      const res = await fetch(candidate, {
+        signal: ctrl.signal,
+        redirect: 'follow',
+        headers: { accept: 'application/json', 'user-agent': 'dsh-index-dedupe/1.6' }
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status} ${candidate}`);
+      const data = await res.json();
+      if (!data || typeof data !== 'object' || !Array.isArray(data.plugins)) throw new Error(`Not an index: ${candidate}`);
+      return data;
     });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json();
+    try {
+      return await Promise.any(attempts);
+    } catch (error) {
+      throw new Error((error?.errors || []).map(item => item?.message || String(item)).join('; ') || String(error));
+    }
   } finally {
     clearTimeout(timer);
+    ctrl.abort();
   }
 }
 
