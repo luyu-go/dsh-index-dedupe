@@ -4,11 +4,18 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
+import Schema from '@deepseek-ai/schemastery';
 import { buildDetailsEntry, buildIconEntry, pickLocalized, systemLanguage } from './detail.js';
 import { installFetchFallback } from './network.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SYSTEM_LANGUAGE = systemLanguage();
+const FILE_CONFIG = (() => {
+  try { return JSON.parse(fs.readFileSync(path.join(__dirname, 'config.json'), 'utf8')); } catch { return {}; }
+})();
+const DEFAULT_SOURCE_URLS = (Array.isArray(FILE_CONFIG.sources) ? FILE_CONFIG.sources : [])
+  .map(source => typeof source === 'string' ? source : source?.url)
+  .filter(url => typeof url === 'string' && url.trim());
 
 export const name = 'dsh-index-dedupe';
 export const reusable = true;
@@ -40,11 +47,7 @@ async function loadCompatibilityEvaluator() {
 }
 
 function loadConfig(userConfig = {}) {
-  let fileCfg = {};
-  const cfgPath = path.join(__dirname, 'config.json');
-  try {
-    if (fs.existsSync(cfgPath)) fileCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-  } catch {}
+  const fileCfg = FILE_CONFIG;
   const rawSources = userConfig.sources || fileCfg.sources || [];
   const seenSources = new Set();
   const sources = rawSources
@@ -64,9 +67,24 @@ function loadConfig(userConfig = {}) {
       .map(name => name.trim()),
     rawMirrors: (Array.isArray(userConfig.rawMirrors) ? userConfig.rawMirrors : fileCfg.rawMirrors || [])
       .filter(url => typeof url === 'string' && /^https:\/\//i.test(url)),
+    autoFillDiscover: userConfig.autoFillDiscover ?? fileCfg.autoFillDiscover ?? true,
     sources
   };
 }
+
+export const Config = Schema.object({
+  sources: Schema.array(Schema.string()).default(DEFAULT_SOURCE_URLS)
+    .description({ zh: '要聚合的插件索引源 URL 列表', en: 'Plugin index source URLs to aggregate' }),
+  autoFillDiscover: Schema.boolean().default(true)
+    .description({ zh: '自动把本地索引地址添加到发现页（保留已有源）', en: 'Add the local index to Discover automatically, keeping existing sources' }),
+  port: Schema.number().default(Number(FILE_CONFIG.port || 37921))
+    .description({ zh: '本地 HTTP 服务端口', en: 'Local HTTP server port' }),
+  timeoutMs: Schema.number().default(Number(FILE_CONFIG.timeoutMs || 15000)),
+  detailTimeoutMs: Schema.number().default(Number(FILE_CONFIG.detailTimeoutMs || 12000)),
+  iconTimeoutMs: Schema.number().default(Number(FILE_CONFIG.iconTimeoutMs || 12000)),
+  npmCanonical: Schema.array(Schema.string()).default(Array.isArray(FILE_CONFIG.npmCanonical) ? FILE_CONFIG.npmCanonical : []),
+  rawMirrors: Schema.array(Schema.string()).default(Array.isArray(FILE_CONFIG.rawMirrors) ? FILE_CONFIG.rawMirrors : [])
+});
 
 export function apply(ctx, userConfig = {}) {
   const cfg = loadConfig(userConfig);
@@ -363,6 +381,27 @@ export function apply(ctx, userConfig = {}) {
 
   let localPort = 0;
   let marketRef = null;
+  let autoFillAttempts = 0;
+  async function autoFillDiscoverSource() {
+    if (!cfg.autoFillDiscover || !marketRef || !localPort || autoFillAttempts >= 12) return;
+    if (typeof marketRef.listIndexes !== 'function' || typeof marketRef.setIndexes !== 'function') return;
+    const target = `http://127.0.0.1:${localPort}/index.json`;
+    try {
+      const listed = marketRef.listIndexes() || [];
+      const urls = listed.map(item => typeof item === 'string' ? item : item?.url).filter(Boolean);
+      if (urls.includes(target)) {
+        autoFillAttempts = 12;
+        return;
+      }
+      await marketRef.setIndexes([...urls, target]);
+      autoFillAttempts = 12;
+      debugLog(`DISCOVER_FILLED ${target}`);
+    } catch (error) {
+      autoFillAttempts++;
+      debugLog(`DISCOVER_FILL_RETRY ${autoFillAttempts} ${String(error?.message || error)}`);
+      if (autoFillAttempts < 12) setTimeout(() => autoFillDiscoverSource().catch(() => {}), 2000);
+    }
+  }
   function invalidateMarketCache() {
     try {
       if (marketRef?.cache instanceof Map) {
@@ -506,6 +545,28 @@ export function apply(ctx, userConfig = {}) {
       return;
     }
 
+    if (url.pathname === '/sources') {
+      const sources = cfg.sources.map(source => {
+        const status = stats[source.name];
+        return {
+          name: source.name,
+          url: source.url,
+          status: status ? (status.ok ? 'loaded' : 'failed') : 'pending',
+          count: status?.count ?? 0,
+          ms: status?.ms ?? null,
+          err: status?.err ?? null
+        };
+      });
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({
+        loadedOnce,
+        updatedAt: lastUpdated ? new Date(lastUpdated).toISOString() : null,
+        total: cache.plugins.length,
+        sources
+      }));
+      return;
+    }
+
     if (url.pathname === '/refresh') {
       try {
         await doRefresh();
@@ -620,6 +681,7 @@ export function apply(ctx, userConfig = {}) {
         onRaw: rawUrl => debugLog(`RAW ${rawUrl}`)
       });
       fetchGuard.setActualPort(actual);
+      setTimeout(() => autoFillDiscoverSource().catch(() => {}), 300);
       doRefresh().catch(err => {
         loadedOnce = true;
         log.warn?.(`initial refresh failed: ${err}`);
@@ -662,6 +724,7 @@ export function apply(ctx, userConfig = {}) {
         market.readEntryDetail = wrapped;
         debugLog('MARKET_PATCHED');
       }
+      setTimeout(() => autoFillDiscoverSource().catch(() => {}), 300);
     } catch (error) {
       debugLog(`MARKET_PATCH_ERROR ${String(error)}`);
     }
