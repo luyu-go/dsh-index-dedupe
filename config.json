@@ -11,7 +11,6 @@
     { "name": "dsh-plugin-catalog", "url": "https://cdn.jsdelivr.net/npm/dsh-plugin-catalog/index.json" },
     { "name": "xdcswe-market", "url": "https://cdn.jsdelivr.net/gh/XDCSWE/dsh-plugin-market@main/index.json" },
     { "name": "vyra-gitcode", "url": "https://ghproxy.net/https://raw.githubusercontent.com/lanxiake/dsh-vyra-plugins/master/docs/index.json" },
-    { "name": "realguan-market-jsdelivr", "url": "https://cdn.jsdelivr.net/gh/realguan/dsh-plugin-market@dist/dsh-index.json" },
     { "name": "xdcswe-market-jsdelivr", "url": "https://cdn.jsdelivr.net/gh/XDCSWE/dsh-plugin-market@main/index.json" },
     { "name": "ivescheung-market-jsdelivr", "url": "https://cdn.jsdelivr.net/gh/IvesCheung/dsh-market@main/index.json" },
     { "name": "ishawnwang-market-gcore", "url": "https://gcore.jsdelivr.net/gh/iShawnWang/dsh-market@main/market/index.json" },
