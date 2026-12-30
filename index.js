@@ -565,7 +565,9 @@ export function apply(ctx, userConfig = {}) {
           status: status ? (status.ok ? 'loaded' : 'failed') : 'pending',
           count: status?.count ?? 0,
           ms: status?.ms ?? null,
-          err: status?.err ?? null
+          err: status?.err ?? null,
+          cached: status?.cached === true,
+          cachedAt: status?.cachedAt ?? null
         };
       });
       res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });

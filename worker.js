@@ -1,8 +1,39 @@
 import { parentPort, workerData } from 'node:worker_threads';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 
 const { sources, timeoutMs, port, npmCanonical = [] } = workerData || { sources: [], timeoutMs: 5000, port: 37921 };
 const canonicalNames = new Set(Array.isArray(npmCanonical) ? npmCanonical : []);
 const canonicalCache = new Map();
+const CACHE_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '.cache');
+const CACHE_REVALIDATE_MS = 5 * 60 * 1000;
+const cachedHits = new Set();
+const cachedAt = new Map();
+
+function sourceCachePath(url) {
+  const hash = crypto.createHash('sha1').update(String(url)).digest('hex').slice(0, 16);
+  return path.join(CACHE_DIR, `${hash}.json`);
+}
+
+function readSourceCache(url) {
+  try {
+    const saved = JSON.parse(fs.readFileSync(sourceCachePath(url), 'utf8'));
+    if (saved && Number.isFinite(saved.savedAt) && saved.data && Array.isArray(saved.data.plugins)) return saved;
+  } catch {}
+  return null;
+}
+
+function writeSourceCache(url, data) {
+  try {
+    fs.mkdirSync(CACHE_DIR, { recursive: true });
+    const target = sourceCachePath(url);
+    const temp = `${target}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(temp, JSON.stringify({ savedAt: Date.now(), url, data }));
+    fs.renameSync(temp, target);
+  } catch {}
+}
 
 const SOURCE_PROXIES = [
   'https://cdn.crashmc.com/',
@@ -51,7 +82,6 @@ function expandSourceUrls(input) {
         const version = match[2];
         const rest = match[3];
         urls.add(`https://unpkg.com/${pkg}${version ? `@${version}` : ''}/${rest}`);
-        urls.add(`https://registry.npmmirror.com/${pkg}/${version || 'latest'}/files/${rest}`);
       }
     }
   } catch {}
@@ -251,7 +281,20 @@ async function fetchSourceJson(url, overrideTimeout) {
   }
   activeSourceFetches++;
   try {
-    return await fetchJson(url, overrideTimeout);
+    const cached = readSourceCache(url);
+    if (cached) {
+      cachedHits.add(url);
+      cachedAt.set(url, cached.savedAt);
+      if (Date.now() - cached.savedAt > CACHE_REVALIDATE_MS) {
+        fetchJson(url, overrideTimeout)
+          .then(data => writeSourceCache(url, data))
+          .catch(() => {});
+      }
+      return cached.data;
+    }
+    const data = await fetchJson(url, overrideTimeout);
+    writeSourceCache(url, data);
+    return data;
   } finally {
     activeSourceFetches--;
     const next = sourceFetchers.shift();
@@ -277,7 +320,7 @@ async function fetchSourceJson(url, overrideTimeout) {
 
   for (const src of sources) {
     const t0 = Date.now();
-      const sourceTimeout = /dsh\.works/.test(src.url)
+      const sourceTimeout = /dsh-plugin-catalog|dsh\.works/.test(src.url)
         ? Math.max(timeoutMs, 45000)
         : /github\.io|jsdelivr\.net/.test(src.url)
           ? Math.max(timeoutMs, 25000)
@@ -285,7 +328,7 @@ async function fetchSourceJson(url, overrideTimeout) {
       fetchSourceJson(src.url, sourceTimeout)
       .then(async (data) => {
         const list = Array.isArray(data?.plugins) ? data.plugins : [];
-        stats[src.name] = { ok: true, count: list.length, ms: Date.now() - t0, err: null };
+        stats[src.name] = { ok: true, count: list.length, ms: Date.now() - t0, err: null, cached: cachedHits.has(src.url), cachedAt: cachedAt.get(src.url) || null };
 
         const upMeta = data?.metadata;
         if (upMeta && typeof upMeta === 'object') {

@@ -9,13 +9,13 @@ window.__ModuleLoader__.load({
     const text = () => isZh()
       ? {
           tab: '已加载源', title: '已加载源', subtitle: '当前聚合插件的索引源状态',
-          waiting: '等待加载', loaded: '已加载', failed: '加载失败',
+          waiting: '等待加载', loaded: '已加载', failed: '加载失败', cached: '上次成功缓存',
           scan: '重新扫描', unreachable: '无法连接本地索引服务',
           summary: (loaded, totalSources, totalPlugins) => `已加载 ${loaded} / ${totalSources} 个源 · 去重后 ${totalPlugins} 个插件`
         }
       : {
           tab: 'Loaded sources', title: 'Loaded sources', subtitle: 'Index sources feeding the local aggregator',
-          waiting: 'Waiting', loaded: 'Loaded', failed: 'Failed',
+          waiting: 'Waiting', loaded: 'Loaded', failed: 'Failed', cached: 'last good cache',
           scan: 'Scan again', unreachable: 'Cannot reach the local index service',
           summary: (loaded, totalSources, totalPlugins) => `${loaded} / ${totalSources} sources loaded · ${totalPlugins} plugins after dedupe`
         };
@@ -128,7 +128,7 @@ window.__ModuleLoader__.load({
                 const color = source.status === 'loaded' ? '#22a06b' : source.status === 'failed' ? '#d94a4a' : '#c48a1c';
                 const label = source.status === 'loaded' ? t.loaded : source.status === 'failed' ? t.failed : t.waiting;
                 const detail = source.status === 'loaded'
-                  ? `${label} ${source.count ?? 0} · ${source.ms ?? 0}ms`
+                  ? `${label}${source.cached ? `（${t.cached}）` : ''} ${source.count ?? 0} · ${source.ms ?? 0}ms`
                   : source.status === 'failed' ? `${label}: ${source.err || ''}` : label;
                 return h('div', { key: source.url, style: { display: 'flex', gap: 10, padding: '10px 0', borderBottom: border } },
                   h('span', { style: { width: 8, height: 8, borderRadius: 8, background: color, flex: 'none', marginTop: 5 } }),
