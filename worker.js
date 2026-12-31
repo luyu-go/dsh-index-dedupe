@@ -4,7 +4,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-const { sources, timeoutMs, port, npmCanonical = [] } = workerData || { sources: [], timeoutMs: 5000, port: 37921 };
+const { sources, timeoutMs, port, npmCanonical = [], forceReload = false } = workerData || { sources: [], timeoutMs: 5000, port: 37921 };
 const canonicalNames = new Set(Array.isArray(npmCanonical) ? npmCanonical : []);
 const canonicalCache = new Map();
 const CACHE_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '.cache');
@@ -275,12 +275,29 @@ function buildCache(merged, categories, labels, sortKeys, port) {
 
 const sourceFetchers = [];
 let activeSourceFetches = 0;
-async function fetchSourceJson(url, overrideTimeout) {
+async function fetchSourceJson(url, overrideTimeout, force = false) {
   if (activeSourceFetches >= 4) {
     await new Promise(resolve => sourceFetchers.push(resolve));
   }
   activeSourceFetches++;
   try {
+    if (force) {
+      let fallback = null;
+      try { fallback = readSourceCache(url); } catch {}
+      try {
+        const fresh = await fetchJson(url, overrideTimeout);
+        writeSourceCache(url, fresh);
+        cachedHits.delete(url);
+        return fresh;
+      } catch (err) {
+        if (fallback?.data) {
+          cachedHits.add(url);
+          cachedAt.set(url, fallback.savedAt);
+          return fallback.data;
+        }
+        throw err;
+      }
+    }
     const cached = readSourceCache(url);
     if (cached) {
       cachedHits.add(url);
@@ -325,7 +342,7 @@ async function fetchSourceJson(url, overrideTimeout) {
         : /github\.io|jsdelivr\.net/.test(src.url)
           ? Math.max(timeoutMs, 25000)
           : timeoutMs;
-      fetchSourceJson(src.url, sourceTimeout)
+      fetchSourceJson(src.url, sourceTimeout, Boolean(forceReload))
       .then(async (data) => {
         const list = Array.isArray(data?.plugins) ? data.plugins : [];
         stats[src.name] = { ok: true, count: list.length, ms: Date.now() - t0, err: null, cached: cachedHits.has(src.url), cachedAt: cachedAt.get(src.url) || null };
@@ -400,7 +417,7 @@ async function fetchSourceJson(url, overrideTimeout) {
           if (repo) seenRepo.set(repo, p);
         }
 
-        if (!sentPartial && merged.length > 0) {
+        if (!sentPartial && merged.length > 0 && !forceReload) {
           sentPartial = true;
           parentPort.postMessage({
             partial: true,

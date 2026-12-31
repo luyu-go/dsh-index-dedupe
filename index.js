@@ -182,6 +182,7 @@ export function apply(ctx, userConfig = {}) {
   let detailActive = 0;
   let refreshHadPartial = false;
   let completedVersion = 0;
+  let activeRefresh = null;
 
   function dropQueuedIcons() {
     for (const batch of iconBatches.splice(0)) {
@@ -286,8 +287,9 @@ export function apply(ctx, userConfig = {}) {
     void getIcon(name, true);
   }
 
-  function doRefresh() {
+  function doRefresh(force = false) {
     if (refreshing) return refreshing;
+    activeRefresh = { force: Boolean(force), startedAt: Date.now(), done: 0, total: cfg.sources.length, error: null, running: true, finishedAt: 0 };
     refreshing = new Promise((resolve, reject) => {
       let worker;
       try {
@@ -296,7 +298,8 @@ export function apply(ctx, userConfig = {}) {
             sources: cfg.sources,
             timeoutMs: cfg.timeoutMs,
             port: cfg.port,
-            npmCanonical: cfg.npmCanonical
+            npmCanonical: cfg.npmCanonical,
+            forceReload: Boolean(force)
           }
         });
       } catch (err) {
@@ -307,6 +310,7 @@ export function apply(ctx, userConfig = {}) {
 
       let messageChain = Promise.resolve();
       worker.on('message', (msg) => {
+        if (activeRefresh && msg?.stats) activeRefresh.done = Object.keys(msg.stats).length;
         if (!msg?.cache) return;
         messageChain = messageChain.then(async () => {
           const decorated = await decorateCompatibility(msg.cache);
@@ -350,11 +354,18 @@ export function apply(ctx, userConfig = {}) {
           Object.assign(stats, msg.stats || {});
           lastUpdated = Date.now();
           loadedOnce = true;
-          if (hadPartial) {
+          if (msg.partial) {
+            activeRefresh.done = Object.keys(msg.stats || {}).length;
+            return;
+          }
+          if (hadPartial || activeRefresh?.force) {
             refreshHadPartial = false;
             completedVersion = Date.now();
             invalidateMarketCache();
           }
+          activeRefresh.running = false;
+          activeRefresh.finishedAt = Date.now();
+          activeRefresh.done = Object.keys(msg.stats || {}).length;
           log.info?.(`dedupe refresh: ${cache.plugins.length} plugins`);
           resolve(cache);
         });
@@ -362,6 +373,7 @@ export function apply(ctx, userConfig = {}) {
 
       worker.on('error', (err) => {
         loadedOnce = true;
+        if (activeRefresh) { activeRefresh.error = String(err?.message || err); activeRefresh.running = false; activeRefresh.finishedAt = Date.now(); }
         log.warn?.(`worker refresh failed: ${err}`);
         reject(err);
       });
@@ -369,6 +381,7 @@ export function apply(ctx, userConfig = {}) {
       worker.on('exit', (code) => {
         if (code !== 0) {
           loadedOnce = true;
+          if (activeRefresh) { activeRefresh.error = `worker exited with code ${code}`; activeRefresh.running = false; activeRefresh.finishedAt = Date.now(); }
           reject(new Error(`worker exited with code ${code}`));
         }
       });
@@ -575,6 +588,10 @@ export function apply(ctx, userConfig = {}) {
         loadedOnce,
         updatedAt: lastUpdated ? new Date(lastUpdated).toISOString() : null,
         total: cache.plugins.length,
+        refreshing: activeRefresh && activeRefresh.running
+          ? { force: activeRefresh.force, done: activeRefresh.done, total: activeRefresh.total, startedAt: activeRefresh.startedAt }
+          : null,
+        lastRefresh: activeRefresh ? { force: activeRefresh.force, done: activeRefresh.done, total: activeRefresh.total, error: activeRefresh.error, finishedAt: activeRefresh.finishedAt || null } : null,
         sources
       }));
       return;
@@ -593,6 +610,17 @@ export function apply(ctx, userConfig = {}) {
         res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ ok: false, error: String(err?.message || err) }));
       }
+      return;
+    }
+
+    if (url.pathname === '/reload' && req.method === 'POST') {
+      let started = false;
+      if (!refreshing) {
+        started = true;
+        doRefresh(true).catch((err) => { log.warn?.(`forced reload failed: ${err}`); });
+      }
+      res.writeHead(202, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: true, started, refreshing: true }));
       return;
     }
 

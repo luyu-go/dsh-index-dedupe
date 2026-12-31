@@ -10,13 +10,13 @@ window.__ModuleLoader__.load({
       ? {
           tab: '已加载源', title: '已加载源', subtitle: '当前聚合插件的索引源状态',
           waiting: '等待加载', loaded: '已加载', failed: '加载失败', cached: '上次成功缓存',
-          scan: '重新扫描', unreachable: '无法连接本地索引服务',
+          scan: '重新扫描', reloadAll: '重新加载所有源', reloading: '正在强制刷新所有源', reloadDone: '所有源已重新加载', reloadFail: '重新加载失败', unreachable: '无法连接本地索引服务',
           summary: (loaded, totalSources, totalPlugins) => `已加载 ${loaded} / ${totalSources} 个源 · 去重后 ${totalPlugins} 个插件`
         }
       : {
           tab: 'Loaded sources', title: 'Loaded sources', subtitle: 'Index sources feeding the local aggregator',
           waiting: 'Waiting', loaded: 'Loaded', failed: 'Failed', cached: 'last good cache',
-          scan: 'Scan again', unreachable: 'Cannot reach the local index service',
+          scan: 'Scan again', reloadAll: 'Reload all sources', reloading: 'Force-reloading all sources', reloadDone: 'All sources reloaded', reloadFail: 'Reload failed', unreachable: 'Cannot reach the local index service',
           summary: (loaded, totalSources, totalPlugins) => `${loaded} / ${totalSources} sources loaded · ${totalPlugins} plugins after dedupe`
         };
 
@@ -25,6 +25,20 @@ window.__ModuleLoader__.load({
       const timer = setTimeout(() => controller.abort(), timeout);
       try {
         const response = await fetch(url, { signal: controller.signal, cache: 'no-store' });
+        if (!response.ok) return null;
+        return await response.json();
+      } catch {
+        return null;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    async function postJson(url, timeout = 8000) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeout);
+      try {
+        const response = await fetch(url, { method: 'POST', signal: controller.signal, cache: 'no-store' });
         if (!response.ok) return null;
         return await response.json();
       } catch {
@@ -63,6 +77,8 @@ window.__ModuleLoader__.load({
       const [nonce, setNonce] = useState(0);
       const [open, setOpen] = useState(false);
       const [visible, setVisible] = useState(false);
+      const [reloading, setReloading] = useState(false);
+      const [notice, setNotice] = useState(null);
 
       useEffect(() => {
         let alive = true;
@@ -76,9 +92,35 @@ window.__ModuleLoader__.load({
           setState({ loading: false, data });
         }
         load();
-        const timer = setInterval(load, 4000);
+        const timer = setInterval(load, state.data?.refreshing ? 1000 : 4000);
         return () => { alive = false; clearInterval(timer); };
-      }, [nonce]);
+      }, [nonce, reloading]);
+
+      useEffect(() => {
+        if (!state.data || !reloading) return;
+        if (!state.data.refreshing) {
+          const last = state.data.lastRefresh;
+          setReloading(false);
+          setNotice(last?.error ? { ok: false, text: `${text().reloadFail}: ${last.error}` } : { ok: true, text: text().reloadDone });
+        }
+      }, [state.data, reloading]);
+
+      const baseRef = React.useRef(null);
+      async function reloadAll() {
+        if (reloading) return;
+        const t0 = text();
+        setReloading(true);
+        setNotice({ ok: true, text: `${t0.reloading}…` });
+        const base = baseRef.current || await findBase();
+        baseRef.current = base;
+        const res = base ? await postJson(`${base}/reload`) : null;
+        if (!res?.ok) {
+          setReloading(false);
+          setNotice({ ok: false, text: t0.reloadFail });
+          return;
+        }
+        setNonce(value => value + 1);
+      }
 
       useEffect(() => {
         let last = false;
@@ -107,6 +149,7 @@ window.__ModuleLoader__.load({
       const data = state.data;
       const sources = Array.isArray(data?.sources) ? data.sources : [];
       const loaded = sources.filter(source => source.status === 'loaded').length;
+      const progress = data?.refreshing;
       const muted = 'var(--dsw-alias-label-secondary, #6b7280)';
       const border = '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.22))';
       if (!visible) return null;
@@ -114,12 +157,14 @@ window.__ModuleLoader__.load({
         style: { position: 'fixed', right: 20, bottom: 20, zIndex: 9998, pointerEvents: 'auto', width: 'min(380px, calc(100vw - 40px))', maxHeight: '62vh', overflow: 'auto', padding: '14px 16px 16px', borderRadius: 12, background: 'var(--dsw-alias-bg-module-platform, #fff)', color: 'var(--dsw-alias-label-primary, #1f2937)', boxShadow: '0 12px 36px rgba(0,0,0,.22)', border }
       },
         h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 } },
-          h('div', { style: { fontSize: 13, fontWeight: 600 } }, `${t.title} · ${loaded}/${sources.length}`),
-          h('div', { style: { display: 'flex', gap: 8 } },
+          h('div', { style: { fontSize: 13, fontWeight: 600 } }, `${t.title} · ${loaded}/${sources.length}${progress ? ` · ${progress.done}/${progress.total}` : ''}`),
+          h('div', { style: { display: 'flex', gap: 8, alignItems: 'center' } },
+            h('button', { type: 'button', disabled: reloading, onClick: reloadAll, title: t.reloadAll, style: { border, borderRadius: 6, padding: '3px 8px', background: 'transparent', color: 'var(--dsw-alias-label-primary, #1f2937)', cursor: reloading ? 'wait' : 'pointer', font: 'inherit', fontSize: 12, opacity: reloading ? 0.6 : 1, whiteSpace: 'nowrap' } }, reloading ? `${t.reloading}…` : t.reloadAll),
             h('button', { type: 'button', onClick: () => { setState({ loading: true, data: null }); setNonce(value => value + 1); }, style: { border: 0, background: 'transparent', color: muted, cursor: 'pointer', font: 'inherit', fontSize: 12 } }, t.scan),
             h('button', { type: 'button', onClick: () => setOpen(false), 'aria-label': '收起', style: { border: 0, background: 'transparent', color: muted, cursor: 'pointer', font: 'inherit', fontSize: 16, lineHeight: 1 } }, '×')
           )
         ),
+        notice ? h('div', { style: { marginTop: 8, fontSize: 12, color: notice.ok ? '#22a06b' : '#d94a4a' } }, notice.text) : null,
         !state.loading && !data
           ? h('div', { style: { marginTop: 14, color: muted, fontSize: 13 } }, t.unreachable)
           : h('div', { style: { marginTop: 10 } },
