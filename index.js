@@ -289,6 +289,9 @@ export function apply(ctx, userConfig = {}) {
 
   function doRefresh(force = false) {
     if (refreshing) return refreshing;
+    if (force) {
+      for (const key of Object.keys(stats)) delete stats[key];
+    }
     activeRefresh = { force: Boolean(force), startedAt: Date.now(), done: 0, total: cfg.sources.length, error: null, running: true, finishedAt: 0 };
     refreshing = new Promise((resolve, reject) => {
       let worker;
@@ -311,6 +314,11 @@ export function apply(ctx, userConfig = {}) {
       let messageChain = Promise.resolve();
       worker.on('message', (msg) => {
         if (activeRefresh && msg?.stats) activeRefresh.done = Object.keys(msg.stats).length;
+        if (msg?.progress && activeRefresh) {
+          Object.assign(stats, msg.stats || {});
+          activeRefresh.done = Object.keys(stats).length;
+          return;
+        }
         if (!msg?.cache) return;
         messageChain = messageChain.then(async () => {
           const decorated = await decorateCompatibility(msg.cache);
@@ -618,6 +626,11 @@ export function apply(ctx, userConfig = {}) {
       if (!refreshing) {
         started = true;
         doRefresh(true).catch((err) => { log.warn?.(`forced reload failed: ${err}`); });
+      } else {
+        const current = refreshing;
+        current.finally(() => {
+          if (!refreshing) doRefresh(true).catch((err) => { log.warn?.(`forced reload failed: ${err}`); });
+        }).catch(() => {});
       }
       res.writeHead(202, { 'content-type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ ok: true, started, refreshing: true }));

@@ -79,6 +79,7 @@ window.__ModuleLoader__.load({
       const [visible, setVisible] = useState(false);
       const [reloading, setReloading] = useState(false);
       const [notice, setNotice] = useState(null);
+      const reloadStartedAt = React.useRef(0);
 
       useEffect(() => {
         let alive = true;
@@ -92,14 +93,14 @@ window.__ModuleLoader__.load({
           setState({ loading: false, data });
         }
         load();
-        const timer = setInterval(load, state.data?.refreshing ? 1000 : 4000);
+        const timer = setInterval(load, reloading || state.data?.refreshing ? 1000 : 4000);
         return () => { alive = false; clearInterval(timer); };
       }, [nonce, reloading]);
 
       useEffect(() => {
         if (!state.data || !reloading) return;
-        if (!state.data.refreshing) {
-          const last = state.data.lastRefresh;
+        const last = state.data.lastRefresh;
+        if (last && Number(last.finishedAt) >= reloadStartedAt.current) {
           setReloading(false);
           setNotice(last?.error ? { ok: false, text: `${text().reloadFail}: ${last.error}` } : { ok: true, text: text().reloadDone });
         }
@@ -111,6 +112,8 @@ window.__ModuleLoader__.load({
         const t0 = text();
         setReloading(true);
         setNotice({ ok: true, text: `${t0.reloading}…` });
+        reloadStartedAt.current = Date.now();
+        setState(prev => ({ ...prev, data: prev.data ? { ...prev.data, sources: [], refreshing: { force: true, done: 0, total: prev.data.sources?.length || 0, startedAt: reloadStartedAt.current } } : prev.data }));
         const base = baseRef.current || await findBase();
         baseRef.current = base;
         const res = base ? await postJson(`${base}/reload`) : null;

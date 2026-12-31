@@ -346,6 +346,7 @@ async function fetchSourceJson(url, overrideTimeout, force = false) {
       .then(async (data) => {
         const list = Array.isArray(data?.plugins) ? data.plugins : [];
         stats[src.name] = { ok: true, count: list.length, ms: Date.now() - t0, err: null, cached: cachedHits.has(src.url), cachedAt: cachedAt.get(src.url) || null };
+        if (forceReload) parentPort.postMessage({ progress: true, stats });
 
         const upMeta = data?.metadata;
         if (upMeta && typeof upMeta === 'object') {
@@ -428,6 +429,7 @@ async function fetchSourceJson(url, overrideTimeout, force = false) {
       })
       .catch((err) => {
         stats[src.name] = { ok: false, count: 0, ms: Date.now() - t0, err: String(err?.message || err) };
+        if (forceReload) parentPort.postMessage({ progress: true, stats });
       })
       .finally(() => {
         pending--;
