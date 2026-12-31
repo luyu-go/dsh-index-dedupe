@@ -13,7 +13,7 @@ const cachedHits = new Set();
 const cachedAt = new Map();
 
 function sourceCachePath(url) {
-  const hash = crypto.createHash('sha1').update(String(url)).digest('hex').slice(0, 16);
+  const hash = crypto.createHash('sha1').update('v2|' + String(url)).digest('hex').slice(0, 16);
   return path.join(CACHE_DIR, `${hash}.json`);
 }
 
@@ -375,10 +375,26 @@ async function fetchSourceJson(url, overrideTimeout) {
           const repo = normRepo(p.repository?.url || p.repository || p.homepage || '');
           const previous = (pkg && seenPkg.get(pkg)) || (repo && seenRepo.get(repo));
           if (previous) {
-            previous.title = mergeLocalized(previous.title, p.title, previous.name);
-            previous.description = mergeLocalized(previous.description, p.description, previous.name);
+            const prevTime = Math.max(0, ...(Array.isArray(previous.versions) ? previous.versions : []).map(v => Number(v?.publishTimestamp) || 0));
+            const nextTime = Math.max(0, ...(Array.isArray(p.versions) ? p.versions : []).map(v => Number(v?.publishTimestamp) || 0));
+            if (nextTime > prevTime) {
+              const title = mergeLocalized(p.title, previous.title, p.name);
+              const description = mergeLocalized(p.description, previous.description, p.name);
+              const versions = [...(p.versions || [])].sort((a, b) => (Number(b?.publishTimestamp) || 0) - (Number(a?.publishTimestamp) || 0));
+              const replacement = { ...previous, ...p, title, description, versions };
+              const idx = merged.indexOf(previous);
+              if (idx >= 0) merged[idx] = replacement;
+              if (pkg) seenPkg.set(pkg, replacement);
+              if (repo) seenRepo.set(repo, replacement);
+              const pRepo = normRepo(p.repository?.url || p.repository || p.homepage || '');
+              if (pRepo) seenRepo.set(pRepo, replacement);
+            } else {
+              previous.title = mergeLocalized(previous.title, p.title, previous.name);
+              previous.description = mergeLocalized(previous.description, p.description, previous.name);
+            }
             continue;
           }
+          p.versions = [...(p.versions || [])].sort((a, b) => (Number(b?.publishTimestamp) || 0) - (Number(a?.publishTimestamp) || 0));
           merged.push(p);
           if (pkg) seenPkg.set(pkg, p);
           if (repo) seenRepo.set(repo, p);
