@@ -503,59 +503,104 @@ export function apply(ctx, userConfig = {}) {
     if (!plugin.repository) delete plugin.repository;
     return plugin;
   }
-  async function searchExactPlugin(query) {
-    const wanted = query.toLowerCase();
+  function hasDshManifest(manifest) {
+    const dsh = manifest?.dsh;
+    if (!dsh || typeof dsh !== 'object') return false;
+    return Boolean(dsh.bundle || dsh.patch || dsh.client || dsh.web || dsh.platform || dsh.profile);
+  }
+  function pluginFromNpmManifest(manifest, published) {
+    const rawRepo = typeof manifest.repository === 'string' ? manifest.repository : manifest.repository?.url;
+    const repoUrl = rawRepo ? rawRepo.replace(/^git\+/, '').replace(/\.git$/, '') : undefined;
+    return makeSearchPlugin({
+      name: manifest.name,
+      title: manifest.name,
+      description: manifest.description,
+      repoUrl,
+      homepage: manifest.homepage,
+      version: manifest.version,
+      publishTimestamp: Number.isFinite(published) ? Math.floor(published / 1000) : undefined,
+      source: { type: 'npm' },
+      engines: manifest.engines
+    });
+  }
+  const searchCache = new Map();
+  async function searchLoosePlugins(query) {
+    const key = query.toLowerCase();
+    const cached = searchCache.get(key);
+    if (cached && Date.now() - cached.at < 5 * 60 * 1000) return cached.plugins;
+    const found = [];
+    const seen = new Set();
+    const add = plugin => {
+      if (!plugin?.name) return;
+      const id = String(plugin.name).toLowerCase();
+      if (seen.has(id)) return;
+      seen.add(id);
+      found.push(plugin);
+    };
     const npmPromise = (async () => {
-      const data = await fetchSearchJson(`https://registry.npmjs.org/${encodeURIComponent(query)}`);
-      const latest = data?.['dist-tags']?.latest;
-      const manifest = data?.versions?.[latest];
-      if (!manifest || String(manifest.name || '').toLowerCase() !== wanted) return null;
-      if (!manifest.dsh || !(manifest.dsh.bundle || manifest.dsh.client || manifest.dsh.patch)) return null;
-      const rawRepo = typeof manifest.repository === 'string' ? manifest.repository : manifest.repository?.url;
-      const repoUrl = rawRepo ? rawRepo.replace(/^git\+/, '').replace(/\.git$/, '') : undefined;
-      const published = Date.parse(data?.time?.[latest] || '');
-      return makeSearchPlugin({
-        name: manifest.name,
-        title: manifest.name,
-        description: manifest.description,
-        repoUrl,
-        homepage: manifest.homepage,
-        version: latest,
-        publishTimestamp: Number.isFinite(published) ? Math.floor(published / 1000) : undefined,
-        source: { type: 'npm' },
-        engines: manifest.engines
-      });
+      let candidates = [];
+      // Exact package hits are cheap and cover names the fuzzy endpoint misses.
+      const exact = await fetchSearchJson(`https://registry.npmjs.org/${encodeURIComponent(query)}`, 8000);
+      if (exact) candidates.push(exact);
+      const fuzzy = await fetchSearchJson(
+        `https://registry.npmjs.org/-/v1/search?text=${encodeURIComponent(query)}&size=20`,
+        9000
+      );
+      for (const item of Array.isArray(fuzzy?.objects) ? fuzzy.objects : []) {
+        if (item?.package?.name) candidates.push(item.package);
+      }
+      let added = 0;
+      await Promise.all(candidates.slice(0, 25).map(async candidate => {
+        try {
+          const name = candidate.name;
+          if (!name || typeof name !== 'string') return;
+          const full = await fetchSearchJson(`https://registry.npmjs.org/${encodeURIComponent(name)}`, 8000);
+          const latest = full?.['dist-tags']?.latest;
+          const manifest = full?.versions?.[latest];
+          if (!manifest || !hasDshManifest(manifest)) return;
+          const published = Date.parse(full?.time?.[latest] || '');
+          const plugin = pluginFromNpmManifest(manifest, published);
+          if (plugin && add(plugin)) added++;
+        } catch {}
+      }));
+      return added;
     })();
     const githubPromise = (async () => {
+      const ghQuery = encodeURIComponent(`${query} dsh-plugin in:name,description`);
       const data = await fetchSearchJson(
-        `https://api.github.com/search/repositories?q=${encodeURIComponent(query)}+in:name&per_page=10`,
+        `https://api.github.com/search/repositories?q=${ghQuery}&per_page=10`,
         9000,
         { accept: 'application/vnd.github+json' }
       );
-      for (const item of Array.isArray(data?.items) ? data.items : []) {
-        const repoName = String(item.name || '').toLowerCase();
-        const fullName = String(item.full_name || '').toLowerCase();
-        if (repoName !== wanted && fullName !== wanted) continue;
-        const pkg = await fetchSearchJson(`https://raw.githubusercontent.com/${item.full_name}/${item.default_branch || 'main'}/package.json`, 7000);
-        if (!pkg || String(pkg.name || '').toLowerCase() !== wanted) continue;
-        if (!pkg.dsh || !(pkg.dsh.bundle || pkg.dsh.client || pkg.dsh.patch)) continue;
-        const pushed = Date.parse(item.pushed_at || '');
-        return makeSearchPlugin({
-          name: pkg.name,
-          title: item.full_name,
-          description: pkg.description,
-          repoUrl: item.html_url,
-          homepage: pkg.homepage || item.html_url,
-          version: pkg.version,
-          publishTimestamp: Number.isFinite(pushed) ? Math.floor(pushed / 1000) : undefined,
-          source: { type: 'github', url: item.html_url, ref: item.default_branch || 'main' },
-          engines: pkg.engines
-        });
-      }
-      return null;
+      const items = Array.isArray(data?.items) ? data.items.slice(0, 10) : [];
+      let added = 0;
+      await Promise.all(items.map(async item => {
+        try {
+          const pkg = await fetchSearchJson(
+            `https://raw.githubusercontent.com/${item.full_name}/${item.default_branch || 'main'}/package.json`,
+            7000
+          );
+          if (!pkg || !pkg.name || !hasDshManifest(pkg)) return;
+          const pushed = Date.parse(item.pushed_at || '');
+          const plugin = makeSearchPlugin({
+            name: pkg.name,
+            title: item.full_name,
+            description: pkg.description,
+            repoUrl: item.html_url,
+            homepage: pkg.homepage || item.html_url,
+            version: pkg.version,
+            publishTimestamp: Number.isFinite(pushed) ? Math.floor(pushed / 1000) : undefined,
+            source: { type: 'github', url: item.html_url, ref: item.default_branch || 'main' },
+            engines: pkg.engines
+          });
+          if (plugin && add(plugin)) added++;
+        } catch {}
+      }));
+      return added;
     })();
-    const [npmPlugin, githubPlugin] = await Promise.all([npmPromise, githubPromise]);
-    return npmPlugin || githubPlugin;
+    await Promise.allSettled([npmPromise, githubPromise]);
+    if (found.length) searchCache.set(key, { at: Date.now(), plugins: found });
+    return found;
   }
   function resolveRawToLocal(rawUrl) {
     if (!localPort) return null;
@@ -800,31 +845,33 @@ export function apply(ctx, userConfig = {}) {
 
     if (url.pathname === '/search') {
       const query = String(url.searchParams.get('q') || '').trim();
-      if (!query || query.length > 214 || /\s/.test(query)) {
+      if (!query || query.length > 80) {
         res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ ok: false, error: 'invalid query' }));
         return;
       }
       try {
         mergeDynamicPlugins();
-        const existing = cache.plugins.find(plugin => String(plugin.name || '').toLowerCase() === query.toLowerCase());
-        if (existing) {
+        const candidates = await searchLoosePlugins(query);
+        const addedPlugins = [];
+        for (const plugin of candidates) {
+          const exists = cache.plugins.some(item =>
+            String(item.name || '').toLowerCase() === String(plugin.name || '').toLowerCase()
+          );
+          if (exists) continue;
+          cache.plugins.push(plugin);
+          dynamicPlugins.push(plugin);
+          addedPlugins.push(plugin);
+        }
+        if (!addedPlugins.length) {
           res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ok: true, added: false, plugin: existing }));
+          res.end(JSON.stringify({ ok: true, added: false, plugins: [] }));
           return;
         }
-        const plugin = await searchExactPlugin(query);
-        if (!plugin) {
-          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ok: true, added: false }));
-          return;
-        }
-        cache.plugins.push(plugin);
-        dynamicPlugins.push(plugin);
         saveDynamicPlugins();
         invalidateMarketCache();
         res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ ok: true, added: true, plugin }));
+        res.end(JSON.stringify({ ok: true, added: true, plugins: addedPlugins }));
       } catch (error) {
         res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ ok: false, error: String(error?.message || error) }));
