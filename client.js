@@ -106,6 +106,32 @@ window.__ModuleLoader__.load({
         }
       }, [state.data, reloading]);
 
+      useEffect(() => {
+        let timer = null;
+        let last = '';
+        const onInput = event => {
+          const el = event.target;
+          if (!el || el.tagName !== 'INPUT') return;
+          const placeholder = String(el.getAttribute('placeholder') || '');
+          if (!/搜索插件|Search plugins/i.test(placeholder)) return;
+          const query = String(el.value || '').trim();
+          if (!query || query === last) return;
+          last = query;
+          clearTimeout(timer);
+          timer = setTimeout(async () => {
+            const base = await findBase();
+            if (!base) return;
+            const result = await getJson(`${base}/search?q=${encodeURIComponent(query)}`, 15000);
+            if (result?.added) await getJson(`${base}/__invalidate`, 2000);
+          }, 350);
+        };
+        document.addEventListener('input', onInput, true);
+        return () => {
+          document.removeEventListener('input', onInput, true);
+          clearTimeout(timer);
+        };
+      }, []);
+
       const baseRef = React.useRef(null);
       async function reloadAll() {
         if (reloading) return;

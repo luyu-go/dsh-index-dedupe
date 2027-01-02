@@ -133,6 +133,20 @@ export function apply(ctx, userConfig = {}) {
     metadata: { categories: {}, labels: {}, sortKeys: {} },
     plugins: []
   };
+  const DYNAMIC_FILE = path.join(__dirname, '.dynamic-plugins.json');
+  let dynamicPlugins = [];
+  try {
+    const saved = JSON.parse(fs.readFileSync(DYNAMIC_FILE, 'utf8'));
+    if (Array.isArray(saved)) dynamicPlugins = saved;
+  } catch {}
+  function saveDynamicPlugins() {
+    try { fs.writeFileSync(DYNAMIC_FILE, JSON.stringify(dynamicPlugins)); } catch {}
+  }
+  function mergeDynamicPlugins() {
+    for (const plugin of dynamicPlugins) {
+      if (plugin?.name && !cache.plugins.some(item => item.name === plugin.name)) cache.plugins.push(plugin);
+    }
+  }
   let lastUpdated = 0;
   let loadedOnce = false;
   let refreshing = null;
@@ -452,6 +466,97 @@ export function apply(ctx, userConfig = {}) {
       }
     } catch {}
   }
+  async function fetchSearchJson(url, timeout = 9000, headers = {}) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeout);
+    try {
+      const response = await fetch(url, {
+        signal: controller.signal,
+        headers: { accept: 'application/json', 'user-agent': 'dsh-index-dedupe', ...headers }
+      });
+      if (!response.ok) return null;
+      return await response.json();
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  function makeSearchPlugin({ name, title, description, repoUrl, homepage, version, publishTimestamp, source, engines }) {
+    const encoded = encodeURIComponent(name);
+    const plugin = {
+      name,
+      title: { en: title || name },
+      description: { en: description || '' },
+      homepage: homepage || repoUrl || '',
+      repository: repoUrl ? { url: repoUrl } : undefined,
+      metadata: { labels: [], sortKeys: {} },
+      versions: [{
+        version: version || '0.0.0',
+        publishTimestamp: publishTimestamp || Math.floor(Date.now() / 1000),
+        source,
+        ...(engines ? { engines } : {})
+      }],
+      detailsUrl: `http://127.0.0.1:${localPort}/detail/${encoded}?v=0`,
+      icon: `http://127.0.0.1:${localPort}/icon/${encoded}?v=0`
+    };
+    if (!plugin.repository) delete plugin.repository;
+    return plugin;
+  }
+  async function searchExactPlugin(query) {
+    const wanted = query.toLowerCase();
+    const npmPromise = (async () => {
+      const data = await fetchSearchJson(`https://registry.npmjs.org/${encodeURIComponent(query)}`);
+      const latest = data?.['dist-tags']?.latest;
+      const manifest = data?.versions?.[latest];
+      if (!manifest || String(manifest.name || '').toLowerCase() !== wanted) return null;
+      if (!manifest.dsh || !(manifest.dsh.bundle || manifest.dsh.client || manifest.dsh.patch)) return null;
+      const rawRepo = typeof manifest.repository === 'string' ? manifest.repository : manifest.repository?.url;
+      const repoUrl = rawRepo ? rawRepo.replace(/^git\+/, '').replace(/\.git$/, '') : undefined;
+      const published = Date.parse(data?.time?.[latest] || '');
+      return makeSearchPlugin({
+        name: manifest.name,
+        title: manifest.name,
+        description: manifest.description,
+        repoUrl,
+        homepage: manifest.homepage,
+        version: latest,
+        publishTimestamp: Number.isFinite(published) ? Math.floor(published / 1000) : undefined,
+        source: { type: 'npm' },
+        engines: manifest.engines
+      });
+    })();
+    const githubPromise = (async () => {
+      const data = await fetchSearchJson(
+        `https://api.github.com/search/repositories?q=${encodeURIComponent(query)}+in:name&per_page=10`,
+        9000,
+        { accept: 'application/vnd.github+json' }
+      );
+      for (const item of Array.isArray(data?.items) ? data.items : []) {
+        const repoName = String(item.name || '').toLowerCase();
+        const fullName = String(item.full_name || '').toLowerCase();
+        if (repoName !== wanted && fullName !== wanted) continue;
+        const pkg = await fetchSearchJson(`https://raw.githubusercontent.com/${item.full_name}/${item.default_branch || 'main'}/package.json`, 7000);
+        if (!pkg || String(pkg.name || '').toLowerCase() !== wanted) continue;
+        if (!pkg.dsh || !(pkg.dsh.bundle || pkg.dsh.client || pkg.dsh.patch)) continue;
+        const pushed = Date.parse(item.pushed_at || '');
+        return makeSearchPlugin({
+          name: pkg.name,
+          title: item.full_name,
+          description: pkg.description,
+          repoUrl: item.html_url,
+          homepage: pkg.homepage || item.html_url,
+          version: pkg.version,
+          publishTimestamp: Number.isFinite(pushed) ? Math.floor(pushed / 1000) : undefined,
+          source: { type: 'github', url: item.html_url, ref: item.default_branch || 'main' },
+          engines: pkg.engines
+        });
+      }
+      return null;
+    })();
+    const [npmPlugin, githubPlugin] = await Promise.all([npmPromise, githubPromise]);
+    return npmPlugin || githubPlugin;
+  }
   function resolveRawToLocal(rawUrl) {
     if (!localPort) return null;
     debugLog(`RESOLVE ${rawUrl}`);
@@ -693,7 +798,42 @@ export function apply(ctx, userConfig = {}) {
       return;
     }
 
+    if (url.pathname === '/search') {
+      const query = String(url.searchParams.get('q') || '').trim();
+      if (!query || query.length > 214 || /\s/.test(query)) {
+        res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'invalid query' }));
+        return;
+      }
+      try {
+        mergeDynamicPlugins();
+        const existing = cache.plugins.find(plugin => String(plugin.name || '').toLowerCase() === query.toLowerCase());
+        if (existing) {
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: true, added: false, plugin: existing }));
+          return;
+        }
+        const plugin = await searchExactPlugin(query);
+        if (!plugin) {
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: true, added: false }));
+          return;
+        }
+        cache.plugins.push(plugin);
+        dynamicPlugins.push(plugin);
+        saveDynamicPlugins();
+        invalidateMarketCache();
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: true, added: true, plugin }));
+      } catch (error) {
+        res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: String(error?.message || error) }));
+      }
+      return;
+    }
+
     if (url.pathname === '/index.json') {
+      mergeDynamicPlugins();
       if (url.searchParams.get('refresh') === '1') {
         try { await doRefresh(); } catch {}
       } else if (cache.plugins.length === 0 && refreshing) {
