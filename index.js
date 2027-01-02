@@ -172,8 +172,8 @@ export function apply(ctx, userConfig = {}) {
     const repoUrl = typeof plugin.repository === 'string' ? plugin.repository : plugin.repository?.url;
     if (typeof repoUrl === 'string' && /^https?:\/\//i.test(repoUrl)) out.repository = { url: repoUrl };
     const encoded = encodeURIComponent(plugin.name);
-    out.detailsUrl = `http://127.0.0.1:${localPort || cfg.port}/detail/${encoded}?v=0`;
-    out.icon = `http://127.0.0.1:${localPort || cfg.port}/icon/${encoded}?v=0`;
+    out.detailsUrl = `http://127.0.0.1:${cfg.port}/detail/${encoded}?v=0`;
+    out.icon = `http://127.0.0.1:${cfg.port}/icon/${encoded}?v=0`;
     return out;
   }
   try {
@@ -187,6 +187,9 @@ export function apply(ctx, userConfig = {}) {
     for (const raw of dynamicPlugins) {
       const plugin = sanitizeDynamicPlugin(raw);
       if (!plugin) continue;
+      const encoded = encodeURIComponent(plugin.name);
+      plugin.detailsUrl = `http://127.0.0.1:${localPort || cfg.port}/detail/${encoded}?v=0`;
+      plugin.icon = `http://127.0.0.1:${localPort || cfg.port}/icon/${encoded}?v=0`;
       const existing = cache.plugins.find(item => item.name === plugin.name);
       if (existing) continue;
       cache.plugins.push(plugin);
