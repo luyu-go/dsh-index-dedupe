@@ -11,13 +11,15 @@ window.__ModuleLoader__.load({
           tab: '已加载源', title: '已加载源', subtitle: '当前聚合插件的索引源状态',
           waiting: '等待加载', loaded: '已加载', failed: '加载失败', cached: '上次成功缓存',
           scan: '重新扫描', reloadAll: '重新加载所有源', reloading: '正在强制刷新所有源', reloadDone: '所有源已重新加载', reloadFail: '重新加载失败', unreachable: '无法连接本地索引服务',
-          summary: (loaded, totalSources, totalPlugins) => `已加载 ${loaded} / ${totalSources} 个源 · 去重后 ${totalPlugins} 个插件`
+          summary: (loaded, totalSources, totalPlugins) => `已加载 ${loaded} / ${totalSources} 个源 · 去重后 ${totalPlugins} 个插件`,
+          searching: '正在搜索 npm 与 GitHub…'
         }
       : {
           tab: 'Loaded sources', title: 'Loaded sources', subtitle: 'Index sources feeding the local aggregator',
           waiting: 'Waiting', loaded: 'Loaded', failed: 'Failed', cached: 'last good cache',
           scan: 'Scan again', reloadAll: 'Reload all sources', reloading: 'Force-reloading all sources', reloadDone: 'All sources reloaded', reloadFail: 'Reload failed', unreachable: 'Cannot reach the local index service',
-          summary: (loaded, totalSources, totalPlugins) => `${loaded} / ${totalSources} sources loaded · ${totalPlugins} plugins after dedupe`
+          summary: (loaded, totalSources, totalPlugins) => `${loaded} / ${totalSources} sources loaded · ${totalPlugins} plugins after dedupe`,
+          searching: 'Searching npm and GitHub…'
         };
 
     async function getJson(url, timeout = 1200) {
@@ -85,6 +87,7 @@ window.__ModuleLoader__.load({
       const [visible, setVisible] = useState(false);
       const [reloading, setReloading] = useState(false);
       const [notice, setNotice] = useState(null);
+      const [searching, setSearching] = useState(null);
       const reloadStartedAt = React.useRef(0);
 
       useEffect(() => {
@@ -127,10 +130,15 @@ window.__ModuleLoader__.load({
           clearTimeout(timer);
           const current = ++seq;
           timer = setTimeout(async () => {
+            setSearching(query);
             const base = await findBase();
-            if (!base || current !== seq) return;
-            const result = await getJson(`${base}/search?q=${encodeURIComponent(query)}`, 8000);
-            if (result?.added && current === seq) await getJson(`${base}/__invalidate`, 2000);
+            if (!base || current !== seq) { if (current === seq) setSearching(null); return; }
+            try {
+              const result = await getJson(`${base}/search?q=${encodeURIComponent(query)}`, 8000);
+              if (result?.added && current === seq) await getJson(`${base}/__invalidate`, 2000);
+            } finally {
+              if (current === seq) setSearching(null);
+            }
           }, 400);
         };
         document.addEventListener('input', onInput, true);
@@ -225,11 +233,18 @@ window.__ModuleLoader__.load({
               })
             )
       );
-      return open ? panel : h('button', {
+      const content = open ? panel : h('button', {
         type: 'button',
         onClick: () => setOpen(true),
         style: { position: 'fixed', right: 20, bottom: 20, zIndex: 9998, pointerEvents: 'auto', border: border, borderRadius: 999, padding: '8px 13px', background: 'var(--dsw-alias-bg-module-platform, #fff)', color: 'var(--dsw-alias-label-primary, #1f2937)', boxShadow: '0 6px 20px rgba(0,0,0,.18)', cursor: 'pointer', font: 'inherit', fontSize: 12, whiteSpace: 'nowrap' }
       }, `${t.title} · ${loaded}/${sources.length}`);
+      return h(React.Fragment, null,
+        searching ? h('div', {
+          role: 'status',
+          style: { position: 'fixed', right: 20, bottom: 68, zIndex: 9999, pointerEvents: 'none', padding: '7px 12px', borderRadius: 999, background: '#1f2937', color: '#fff', font: 'inherit', fontSize: 12, boxShadow: '0 4px 14px rgba(0,0,0,.25)', whiteSpace: 'nowrap' }
+        }, `${t.searching} 「${searching}」`) : null,
+        content
+      );
     }
 
     return {
