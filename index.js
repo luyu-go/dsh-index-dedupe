@@ -579,7 +579,7 @@ export function apply(ctx, userConfig = {}) {
       repoUrl,
       homepage: manifest.homepage,
       version: manifest.version,
-      publishTimestamp: Number.isFinite(published) ? Math.floor(published / 1000) : undefined,
+      publishTimestamp: Number.isFinite(published) ? Math.floor(published) : undefined,
       source: { type: 'npm' },
       engines: manifest.engines
     });
@@ -1008,8 +1008,22 @@ export function apply(ctx, userConfig = {}) {
           new Promise(r => setTimeout(r, 800))
         ]);
       }
+      const activePort = localPort || cfg.port;
+      const outCache = {
+        ...cache,
+        plugins: cache.plugins.map(plugin => {
+          const out = { ...plugin };
+          if (typeof out.icon === 'string' && /^http:\/\/(?:127\.0\.0\.1|localhost):\d+\//i.test(out.icon)) {
+            out.icon = out.icon.replace(/^http:\/\/(?:127\.0\.0\.1|localhost):\d+\//i, `http://127.0.0.1:${activePort}/`);
+          }
+          if (typeof out.detailsUrl === 'string' && /^http:\/\/(?:127\.0\.0\.1|localhost):\d+\//i.test(out.detailsUrl)) {
+            out.detailsUrl = out.detailsUrl.replace(/^http:\/\/(?:127\.0\.0\.1|localhost):\d+\//i, `http://127.0.0.1:${activePort}/`);
+          }
+          return out;
+        })
+      };
       res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify(cache));
+      res.end(JSON.stringify(outCache));
       return;
     }
 
