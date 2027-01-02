@@ -135,23 +135,61 @@ export function apply(ctx, userConfig = {}) {
   };
   const DYNAMIC_FILE = path.join(__dirname, '.dynamic-plugins.json');
   let dynamicPlugins = [];
+  function sanitizeDynamicPlugin(plugin) {
+    if (!plugin || typeof plugin.name !== 'string' || !plugin.name.trim()) return null;
+    const versions = [];
+    for (const raw of Array.isArray(plugin.versions) ? plugin.versions : []) {
+      if (!raw || !validSemver(raw.version)) continue;
+      const source = raw.source;
+      if (!source || typeof source !== 'object') continue;
+      if (source.type === 'npm') {
+        versions.push({
+          version: raw.version,
+          publishTimestamp: Number.isFinite(raw.publishTimestamp) ? Math.floor(raw.publishTimestamp) : Math.floor(Date.now() / 1000),
+          source: { type: 'npm' },
+          ...(validDshRange(raw.engines?.dsh) ? { engines: { dsh: raw.engines.dsh } } : {})
+        });
+      } else if (source.type === 'git' && /^[0-9a-f]{40}$/.test(String(source.commit || ''))) {
+        versions.push({
+          version: raw.version,
+          publishTimestamp: Number.isFinite(raw.publishTimestamp) ? Math.floor(raw.publishTimestamp) : Math.floor(Date.now() / 1000),
+          source: { type: 'git', url: source.url, commit: source.commit, ...(source.path ? { path: source.path } : {}) },
+          ...(validDshRange(raw.engines?.dsh) ? { engines: { dsh: raw.engines.dsh } } : {})
+        });
+      }
+    }
+    if (!versions.length) return null;
+    const title = typeof plugin.title === 'string' ? { en: plugin.title } : (plugin.title && typeof plugin.title === 'object' ? plugin.title : { en: plugin.name });
+    const description = typeof plugin.description === 'string' ? { en: plugin.description } : (plugin.description && typeof plugin.description === 'object' ? plugin.description : undefined);
+    const out = {
+      name: plugin.name,
+      title,
+      ...(description ? { description } : {}),
+      metadata: {},
+      versions
+    };
+    if (typeof plugin.homepage === 'string' && /^https?:\/\//i.test(plugin.homepage)) out.homepage = plugin.homepage;
+    const repoUrl = typeof plugin.repository === 'string' ? plugin.repository : plugin.repository?.url;
+    if (typeof repoUrl === 'string' && /^https?:\/\//i.test(repoUrl)) out.repository = { url: repoUrl };
+    const encoded = encodeURIComponent(plugin.name);
+    out.detailsUrl = `http://127.0.0.1:${localPort || cfg.port}/detail/${encoded}?v=0`;
+    out.icon = `http://127.0.0.1:${localPort || cfg.port}/icon/${encoded}?v=0`;
+    return out;
+  }
   try {
     const saved = JSON.parse(fs.readFileSync(DYNAMIC_FILE, 'utf8'));
-    if (Array.isArray(saved)) dynamicPlugins = saved.filter(plugin => {
-      if (!plugin || typeof plugin.name !== 'string' || !plugin.versions?.length) return false;
-      const source = plugin.versions[0]?.source;
-      if (!source) return false;
-      if (source.type === 'npm') return true;
-      if (source.type === 'git') return /^[0-9a-f]{40}$/.test(String(source.commit || ''));
-      return false;
-    });
+    if (Array.isArray(saved)) dynamicPlugins = saved.map(sanitizeDynamicPlugin).filter(Boolean);
   } catch {}
   function saveDynamicPlugins() {
     try { fs.writeFileSync(DYNAMIC_FILE, JSON.stringify(dynamicPlugins)); } catch {}
   }
   function mergeDynamicPlugins() {
-    for (const plugin of dynamicPlugins) {
-      if (plugin?.name && !cache.plugins.some(item => item.name === plugin.name)) cache.plugins.push(plugin);
+    for (const raw of dynamicPlugins) {
+      const plugin = sanitizeDynamicPlugin(raw);
+      if (!plugin) continue;
+      const existing = cache.plugins.find(item => item.name === plugin.name);
+      if (existing) continue;
+      cache.plugins.push(plugin);
     }
   }
   let lastUpdated = 0;
