@@ -137,7 +137,14 @@ export function apply(ctx, userConfig = {}) {
   let dynamicPlugins = [];
   try {
     const saved = JSON.parse(fs.readFileSync(DYNAMIC_FILE, 'utf8'));
-    if (Array.isArray(saved)) dynamicPlugins = saved;
+    if (Array.isArray(saved)) dynamicPlugins = saved.filter(plugin => {
+      if (!plugin || typeof plugin.name !== 'string' || !plugin.versions?.length) return false;
+      const source = plugin.versions[0]?.source;
+      if (!source) return false;
+      if (source.type === 'npm') return true;
+      if (source.type === 'git') return /^[0-9a-f]{40}$/.test(String(source.commit || ''));
+      return false;
+    });
   } catch {}
   function saveDynamicPlugins() {
     try { fs.writeFileSync(DYNAMIC_FILE, JSON.stringify(dynamicPlugins)); } catch {}
@@ -482,25 +489,38 @@ export function apply(ctx, userConfig = {}) {
       clearTimeout(timer);
     }
   }
+  function validSemver(v) {
+    return typeof v === 'string' && /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(v);
+  }
+  function validDshRange(range) {
+    return typeof range === 'string'
+      && range.length > 0 && range.length <= 120
+      && /^[0-9A-Za-z.\-+<>=~^|*\s]+$/.test(range)
+      && /\d+\.\d+\.\d+/.test(range);
+  }
   function makeSearchPlugin({ name, title, description, repoUrl, homepage, version, publishTimestamp, source, engines }) {
     const encoded = encodeURIComponent(name);
+    const ver = validSemver(version) ? version : '0.0.0';
+    const ts = Number.isFinite(publishTimestamp) && publishTimestamp > 0
+      ? Math.floor(publishTimestamp)
+      : Math.floor(Date.now() / 1000);
     const plugin = {
       name,
       title: { en: title || name },
       description: { en: description || '' },
-      homepage: homepage || repoUrl || '',
-      repository: repoUrl ? { url: repoUrl } : undefined,
-      metadata: { labels: [], sortKeys: {} },
+      metadata: {},
       versions: [{
-        version: version || '0.0.0',
-        publishTimestamp: publishTimestamp || Math.floor(Date.now() / 1000),
+        version: ver,
+        publishTimestamp: ts,
         source,
-        ...(engines ? { engines } : {})
+        ...(validDshRange(engines?.dsh) ? { engines: { dsh: engines.dsh } } : {})
       }],
       detailsUrl: `http://127.0.0.1:${localPort}/detail/${encoded}?v=0`,
       icon: `http://127.0.0.1:${localPort}/icon/${encoded}?v=0`
     };
-    if (!plugin.repository) delete plugin.repository;
+    const home = String(homepage || repoUrl || '');
+    if (/^https?:\/\//i.test(home)) plugin.homepage = home;
+    if (repoUrl && /^https:\/\/github\.com\/[^/\s]+\/[^/\s]+$/i.test(repoUrl)) plugin.repository = { url: repoUrl };
     return plugin;
   }
   function hasDshManifest(manifest) {
@@ -524,81 +544,108 @@ export function apply(ctx, userConfig = {}) {
     });
   }
   const searchCache = new Map();
-  async function searchLoosePlugins(query) {
-    const key = query.toLowerCase();
+  async function fetchHtmlJson(url, timeout = 8000, accept = 'application/vnd.github+json') {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeout);
+    try {
+      const response = await fetch(url, {
+        signal: controller.signal,
+        headers: { accept, 'user-agent': 'dsh-index-dedupe' }
+      });
+      if (!response.ok) return null;
+      return await response.json();
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  async function fetchRawPackage(fullName, branch, timeout = 7000) {
+    const b = branch || 'main';
+    return await fetchSearchJson(
+      `https://raw.githubusercontent.com/${fullName}/${b}/package.json`,
+      timeout
+    );
+  }
+  async function exactNpmPlugin(query) {
+    const wanted = query.toLowerCase();
+    const full = await fetchSearchJson(`https://registry.npmjs.org/${encodeURIComponent(query)}`, 9000);
+    const latest = full?.['dist-tags']?.latest;
+    const manifest = full?.versions?.[latest];
+    if (!manifest || String(manifest.name || '').toLowerCase() !== wanted) return null;
+    if (!hasDshManifest(manifest)) return null;
+    const published = Date.parse(full?.time?.[latest] || '');
+    return pluginFromNpmManifest(manifest, Number.isFinite(published) ? Math.floor(published / 1000) : undefined);
+  }
+  async function exactGithubPlugins(query) {
+    const wanted = query.toLowerCase();
+    const items = [];
+    const repos = await fetchHtmlJson(
+      `https://api.github.com/search/repositories?q=${encodeURIComponent(query)}+in:name&per_page=10`
+    );
+    for (const item of Array.isArray(repos?.items) ? repos.items : []) {
+      const repoName = String(item.name || '').toLowerCase();
+      const fullName = String(item.full_name || '').toLowerCase();
+      if (repoName !== wanted && fullName !== wanted) continue;
+      items.push(item);
+    }
+    const out = [];
+    for (const item of items.slice(0, 4)) {
+      try {
+        const branch = item.default_branch || 'main';
+        const pkg = await fetchRawPackage(item.full_name, branch, 8000);
+        if (!pkg || !pkg.name || !hasDshManifest(pkg)) continue;
+        if (String(pkg.name).toLowerCase() !== wanted) continue;
+        const pkgName = String(pkg.name);
+        // Prefer an npm release of the same package when it exists.
+        const npmFull = await fetchSearchJson(`https://registry.npmjs.org/${encodeURIComponent(pkgName)}`, 8000);
+        const latest = npmFull?.['dist-tags']?.latest;
+        if (latest && npmFull?.versions?.[latest] && hasDshManifest(npmFull.versions[latest])) {
+          const published = Date.parse(npmFull?.time?.[latest] || '');
+          const plugin = pluginFromNpmManifest(npmFull.versions[latest], Number.isFinite(published) ? Math.floor(published / 1000) : undefined);
+          if (plugin) { out.push(plugin); continue; }
+        }
+        // Git-only package: needs a 40-hex commit SHA for format-1.
+        const commit = await fetchHtmlJson(
+          `https://api.github.com/repos/${pkgName.split('/').length > 1 ? item.full_name : item.full_name}/commits/${encodeURIComponent(branch)}`,
+          8000
+        );
+        const sha = String(commit?.sha || item?.sha || '').toLowerCase();
+        if (!/^[0-9a-f]{40}$/.test(sha)) continue;
+        const pushed = Date.parse(item.pushed_at || '');
+        const plugin = makeSearchPlugin({
+          name: pkgName,
+          title: item.full_name,
+          description: pkg.description,
+          repoUrl: /^https:\/\/github\.com\/[^/]+\/[^/]+$/.test(item.html_url || '') ? item.html_url : `https://github.com/${item.full_name}`,
+          homepage: pkg.homepage || item.html_url,
+          version: validSemver(pkg.version) ? pkg.version : '0.0.0',
+          publishTimestamp: Number.isFinite(pushed) ? Math.floor(pushed / 1000) : undefined,
+          source: { type: 'git', url: `https://github.com/${item.full_name}`, commit: sha },
+          engines: pkg.engines
+        });
+        if (plugin) out.push(plugin);
+      } catch {}
+    }
+    return out;
+  }
+  async function searchExactPlugins(query) {
+    const key = String(query || '').toLowerCase();
     const cached = searchCache.get(key);
     if (cached && Date.now() - cached.at < 5 * 60 * 1000) return cached.plugins;
+    const [npmPlugin, githubPlugins] = await Promise.all([
+      exactNpmPlugin(query),
+      exactGithubPlugins(query)
+    ]);
     const found = [];
     const seen = new Set();
-    const add = plugin => {
-      if (!plugin?.name) return;
-      const id = String(plugin.name).toLowerCase();
-      if (seen.has(id)) return;
+    for (const plugin of [npmPlugin, ...githubPlugins]) {
+      if (!plugin?.name) continue;
+      const id = plugin.name.toLowerCase();
+      if (seen.has(id)) continue;
       seen.add(id);
       found.push(plugin);
-    };
-    const npmPromise = (async () => {
-      let candidates = [];
-      // Exact package hits are cheap and cover names the fuzzy endpoint misses.
-      const exact = await fetchSearchJson(`https://registry.npmjs.org/${encodeURIComponent(query)}`, 8000);
-      if (exact) candidates.push(exact);
-      const fuzzy = await fetchSearchJson(
-        `https://registry.npmjs.org/-/v1/search?text=${encodeURIComponent(query)}&size=20`,
-        9000
-      );
-      for (const item of Array.isArray(fuzzy?.objects) ? fuzzy.objects : []) {
-        if (item?.package?.name) candidates.push(item.package);
-      }
-      let added = 0;
-      await Promise.all(candidates.slice(0, 25).map(async candidate => {
-        try {
-          const name = candidate.name;
-          if (!name || typeof name !== 'string') return;
-          const full = await fetchSearchJson(`https://registry.npmjs.org/${encodeURIComponent(name)}`, 8000);
-          const latest = full?.['dist-tags']?.latest;
-          const manifest = full?.versions?.[latest];
-          if (!manifest || !hasDshManifest(manifest)) return;
-          const published = Date.parse(full?.time?.[latest] || '');
-          const plugin = pluginFromNpmManifest(manifest, published);
-          if (plugin && add(plugin)) added++;
-        } catch {}
-      }));
-      return added;
-    })();
-    const githubPromise = (async () => {
-      const ghQuery = encodeURIComponent(`${query} dsh-plugin in:name,description`);
-      const data = await fetchSearchJson(
-        `https://api.github.com/search/repositories?q=${ghQuery}&per_page=10`,
-        9000,
-        { accept: 'application/vnd.github+json' }
-      );
-      const items = Array.isArray(data?.items) ? data.items.slice(0, 10) : [];
-      let added = 0;
-      await Promise.all(items.map(async item => {
-        try {
-          const pkg = await fetchSearchJson(
-            `https://raw.githubusercontent.com/${item.full_name}/${item.default_branch || 'main'}/package.json`,
-            7000
-          );
-          if (!pkg || !pkg.name || !hasDshManifest(pkg)) return;
-          const pushed = Date.parse(item.pushed_at || '');
-          const plugin = makeSearchPlugin({
-            name: pkg.name,
-            title: item.full_name,
-            description: pkg.description,
-            repoUrl: item.html_url,
-            homepage: pkg.homepage || item.html_url,
-            version: pkg.version,
-            publishTimestamp: Number.isFinite(pushed) ? Math.floor(pushed / 1000) : undefined,
-            source: { type: 'github', url: item.html_url, ref: item.default_branch || 'main' },
-            engines: pkg.engines
-          });
-          if (plugin && add(plugin)) added++;
-        } catch {}
-      }));
-      return added;
-    })();
-    await Promise.allSettled([npmPromise, githubPromise]);
+    }
     if (found.length) searchCache.set(key, { at: Date.now(), plugins: found });
     return found;
   }
@@ -852,7 +899,7 @@ export function apply(ctx, userConfig = {}) {
       }
       try {
         mergeDynamicPlugins();
-        const candidates = await searchLoosePlugins(query);
+        const candidates = await searchExactPlugins(query);
         const addedPlugins = [];
         for (const plugin of candidates) {
           const exists = cache.plugins.some(item =>
