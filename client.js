@@ -48,13 +48,19 @@ window.__ModuleLoader__.load({
       }
     }
 
-    async function findBase() {
+    let cachedBase = null;
+    let cachedBaseAt = 0;
+    async function findBase(force = false) {
+      if (!force && cachedBase && Date.now() - cachedBaseAt < 30000) return cachedBase;
       const results = await Promise.all(PORTS.map(async port => {
         const base = `http://127.0.0.1:${port}`;
         const sources = await getJson(`${base}/sources`, 1000);
         return sources && Array.isArray(sources.sources) ? { base, port } : null;
       }));
-      return results.filter(Boolean).sort((left, right) => right.port - left.port)[0]?.base || null;
+      const found = results.filter(Boolean).sort((left, right) => right.port - left.port)[0]?.base || null;
+      if (found) { cachedBase = found; cachedBaseAt = Date.now(); }
+      else { cachedBase = null; cachedBaseAt = 0; }
+      return found;
     }
 
     function onDiscoverPage() {
@@ -107,9 +113,10 @@ window.__ModuleLoader__.load({
       }, [state.data, reloading]);
 
       useEffect(() => {
+        let timer = null;
         let last = '';
-        const onKeyDown = async event => {
-          if (event.key !== 'Enter') return;
+        let seq = 0;
+        const onInput = event => {
           const el = event.target;
           if (!el || el.tagName !== 'INPUT') return;
           const placeholder = String(el.getAttribute('placeholder') || '');
@@ -117,14 +124,19 @@ window.__ModuleLoader__.load({
           const query = String(el.value || '').trim();
           if (!query || query === last) return;
           last = query;
-          const base = await findBase();
-          if (!base) return;
-          const result = await getJson(`${base}/search?q=${encodeURIComponent(query)}`, 15000);
-          if (result?.added) await getJson(`${base}/__invalidate`, 2000);
+          clearTimeout(timer);
+          const current = ++seq;
+          timer = setTimeout(async () => {
+            const base = await findBase();
+            if (!base || current !== seq) return;
+            const result = await getJson(`${base}/search?q=${encodeURIComponent(query)}`, 8000);
+            if (result?.added && current === seq) await getJson(`${base}/__invalidate`, 2000);
+          }, 400);
         };
-        document.addEventListener('keydown', onKeyDown, true);
+        document.addEventListener('input', onInput, true);
         return () => {
-          document.removeEventListener('keydown', onKeyDown, true);
+          document.removeEventListener('input', onInput, true);
+          clearTimeout(timer);
         };
       }, []);
 

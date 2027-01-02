@@ -703,10 +703,12 @@ export function apply(ctx, userConfig = {}) {
     const key = String(query || '').toLowerCase();
     const cached = searchCache.get(key);
     if (cached && Date.now() - cached.at < 5 * 60 * 1000) return cached.plugins;
-    const [npmPlugin, githubPlugins] = await Promise.all([
-      exactNpmPlugin(query),
-      exactGithubPlugins(query)
-    ]);
+    const npmPlugin = await exactNpmPlugin(query);
+    if (npmPlugin) {
+      searchCache.set(key, { at: Date.now(), plugins: [npmPlugin] });
+      return [npmPlugin];
+    }
+    const githubPlugins = await exactGithubPlugins(query);
     const found = [];
     const seen = new Set();
     for (const plugin of [npmPlugin, ...githubPlugins]) {
