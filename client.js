@@ -107,9 +107,9 @@ window.__ModuleLoader__.load({
       }, [state.data, reloading]);
 
       useEffect(() => {
-        let timer = null;
         let last = '';
-        const onInput = event => {
+        const onKeyDown = async event => {
+          if (event.key !== 'Enter') return;
           const el = event.target;
           if (!el || el.tagName !== 'INPUT') return;
           const placeholder = String(el.getAttribute('placeholder') || '');
@@ -117,18 +117,14 @@ window.__ModuleLoader__.load({
           const query = String(el.value || '').trim();
           if (!query || query === last) return;
           last = query;
-          clearTimeout(timer);
-          timer = setTimeout(async () => {
-            const base = await findBase();
-            if (!base) return;
-            const result = await getJson(`${base}/search?q=${encodeURIComponent(query)}`, 15000);
-            if (result?.added) await getJson(`${base}/__invalidate`, 2000);
-          }, 350);
+          const base = await findBase();
+          if (!base) return;
+          const result = await getJson(`${base}/search?q=${encodeURIComponent(query)}`, 15000);
+          if (result?.added) await getJson(`${base}/__invalidate`, 2000);
         };
-        document.addEventListener('input', onInput, true);
+        document.addEventListener('keydown', onKeyDown, true);
         return () => {
-          document.removeEventListener('input', onInput, true);
-          clearTimeout(timer);
+          document.removeEventListener('keydown', onKeyDown, true);
         };
       }, []);
 

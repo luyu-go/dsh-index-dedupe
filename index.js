@@ -620,39 +620,68 @@ export function apply(ctx, userConfig = {}) {
   }
   async function exactGithubPlugins(query) {
     const wanted = query.toLowerCase();
+    const repoResults = await Promise.all([
+      (async () => {
+        try {
+          const item = await fetchHtmlJson(`https://api.github.com/repos/${encodeURIComponent(query)}`, 7000);
+          if (item && item.name && String(item.full_name || '').toLowerCase() === wanted) return item;
+        } catch {}
+        return null;
+      })(),
+      (async () => {
+        try {
+          const repos = await fetchHtmlJson(
+            `https://api.github.com/search/repositories?q=${encodeURIComponent(query)}+in:name&per_page=10`,
+            8000
+          );
+          return (Array.isArray(repos?.items) ? repos.items : []).find(item => {
+            const repoName = String(item.name || '').toLowerCase();
+            const fullName = String(item.full_name || '').toLowerCase();
+            return repoName === wanted || fullName === wanted;
+          }) || null;
+        } catch {
+          return null;
+        }
+      })()
+    ]);
     const items = [];
-    const repos = await fetchHtmlJson(
-      `https://api.github.com/search/repositories?q=${encodeURIComponent(query)}+in:name&per_page=10`
-    );
-    for (const item of Array.isArray(repos?.items) ? repos.items : []) {
-      const repoName = String(item.name || '').toLowerCase();
-      const fullName = String(item.full_name || '').toLowerCase();
-      if (repoName !== wanted && fullName !== wanted) continue;
+    for (const item of repoResults) {
+      if (!item || items.some(x => x.full_name === item.full_name)) continue;
       items.push(item);
     }
-    const out = [];
-    for (const item of items.slice(0, 4)) {
+    const directResults = await Promise.all(items.slice(0, 3).map(async item => {
       try {
-        const branch = item.default_branch || 'main';
-        const pkg = await fetchRawPackage(item.full_name, branch, 8000);
-        if (!pkg || !pkg.name || !hasDshManifest(pkg)) continue;
-        if (String(pkg.name).toLowerCase() !== wanted) continue;
+        const pkg = await fetchRawPackage(item.full_name, item.default_branch || 'main', 5000);
+        if (!pkg || !hasDshManifest(pkg)) return null;
+        return { item, pkg };
+      } catch {
+        return null;
+      }
+    }));
+    const direct = directResults.filter(Boolean);
+    // Keep old behavior: only plugins whose package.json name matches exactly.
+    const verified = direct.filter(entry => String(entry.pkg.name || '').toLowerCase() === wanted).slice(0, 2);
+    const results = [];
+    await Promise.all(verified.map(async ({ item, pkg }) => {
+      try {
         const pkgName = String(pkg.name);
-        // Prefer an npm release of the same package when it exists.
-        const npmFull = await fetchSearchJson(`https://registry.npmjs.org/${encodeURIComponent(pkgName)}`, 8000);
+        const npmFull = await fetchSearchJson(`https://registry.npmjs.org/${encodeURIComponent(pkgName)}`, 6000);
         const latest = npmFull?.['dist-tags']?.latest;
         if (latest && npmFull?.versions?.[latest] && hasDshManifest(npmFull.versions[latest])) {
           const published = Date.parse(npmFull?.time?.[latest] || '');
           const plugin = pluginFromNpmManifest(npmFull.versions[latest], Number.isFinite(published) ? Math.floor(published / 1000) : undefined);
-          if (plugin) { out.push(plugin); continue; }
+          if (plugin) { results.push(plugin); return; }
         }
-        // Git-only package: needs a 40-hex commit SHA for format-1.
+      } catch {}
+      try {
+        const branch = item.default_branch || 'main';
         const commit = await fetchHtmlJson(
-          `https://api.github.com/repos/${pkgName.split('/').length > 1 ? item.full_name : item.full_name}/commits/${encodeURIComponent(branch)}`,
-          8000
+          `https://api.github.com/repos/${item.full_name}/commits/${encodeURIComponent(branch)}`,
+          6000
         );
-        const sha = String(commit?.sha || item?.sha || '').toLowerCase();
-        if (!/^[0-9a-f]{40}$/.test(sha)) continue;
+        const sha = String(commit?.sha || '').toLowerCase();
+        const pkgName = String(pkg.name);
+        if (!/^[0-9a-f]{40}$/.test(sha)) return;
         const pushed = Date.parse(item.pushed_at || '');
         const plugin = makeSearchPlugin({
           name: pkgName,
@@ -665,10 +694,10 @@ export function apply(ctx, userConfig = {}) {
           source: { type: 'git', url: `https://github.com/${item.full_name}`, commit: sha },
           engines: pkg.engines
         });
-        if (plugin) out.push(plugin);
+        if (plugin) results.push(plugin);
       } catch {}
-    }
-    return out;
+    }));
+    return results;
   }
   async function searchExactPlugins(query) {
     const key = String(query || '').toLowerCase();
