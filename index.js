@@ -159,8 +159,21 @@ export function apply(ctx, userConfig = {}) {
       }
     }
     if (!versions.length) return null;
-    const title = typeof plugin.title === 'string' ? { en: plugin.title } : (plugin.title && typeof plugin.title === 'object' ? plugin.title : { en: plugin.name });
-    const description = typeof plugin.description === 'string' ? { en: plugin.description } : (plugin.description && typeof plugin.description === 'object' ? plugin.description : undefined);
+    const normalizeText = (value, fallback) => {
+      if (typeof value === 'string' && value.trim()) return { en: value.trim() };
+      if (!value || typeof value !== 'object') return fallback;
+      const out = {};
+      for (const [lang, text] of Object.entries(value)) {
+        if (typeof text !== 'string') continue;
+        const key = String(lang).toLowerCase().replace(/_/g, '-');
+        if (/^[a-z]{2,8}(?:-[a-z0-9]{1,8})*$/.test(key) && text.trim()) out[key] = text.trim();
+      }
+      if (!Object.keys(out).length) return fallback;
+      if (!out.en) out.en = Object.values(out)[0];
+      return out;
+    };
+    const title = normalizeText(plugin.title, { en: plugin.name });
+    const description = normalizeText(plugin.description, undefined);
     const out = {
       name: plugin.name,
       title,
