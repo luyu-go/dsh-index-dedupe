@@ -190,6 +190,7 @@ export function apply(ctx, userConfig = {}) {
       const encoded = encodeURIComponent(plugin.name);
       plugin.detailsUrl = `http://127.0.0.1:${localPort || cfg.port}/detail/${encoded}?v=0`;
       plugin.icon = `http://127.0.0.1:${localPort || cfg.port}/icon/${encoded}?v=0`;
+      if (plugin.versions.every(v => v.source?.type !== 'npm')) continue;
       const existing = cache.plugins.find(item => item.name === plugin.name);
       if (existing) continue;
       cache.plugins.push(plugin);
@@ -1011,7 +1012,7 @@ export function apply(ctx, userConfig = {}) {
       const activePort = localPort || cfg.port;
       const outCache = {
         ...cache,
-        plugins: cache.plugins.map(plugin => {
+        plugins: cache.plugins.filter(plugin => !(plugin.versions?.every(v => v.source?.type === 'git') && dynamicPlugins.some(d => d.name === plugin.name))).map(plugin => {
           const out = { ...plugin };
           if (typeof out.icon === 'string' && /^http:\/\/(?:127\.0\.0\.1|localhost):\d+\//i.test(out.icon)) {
             out.icon = out.icon.replace(/^http:\/\/(?:127\.0\.0\.1|localhost):\d+\//i, `http://127.0.0.1:${activePort}/`);
